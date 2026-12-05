@@ -13,7 +13,6 @@ namespace {
 using Action = Selection::Action;
 using Json = std::unique_ptr<json_object, decltype(&json_object_put)>;
 constexpr std::size_t reply_limit = 16384;
-constexpr std::string_view session_date = "2026-12-05";
 constexpr std::string_view rules =
     R"(Разбери одно сообщение посетителя студии. Верни только заполненные поля заданной схемы.
 Запрашивает лепку, гончарное занятие или керамику — ceramics. Явно иное занятие — other, без вида занятия — unspecified. При опечатках и раздельном написании слов определяй занятие по смыслу; прыжки с парашютом, танцы и другие виды спорта относятся к other. Извлеки только явно указанный размер группы, в том числе числительные и «вдвоем». Верни точное количество от 1 до 1000 включительно, даже если группа кажется большой. Если количество неизвестно, неоднозначно или вне этого диапазона, верни null. Число доступных мест проверяет каталог.
@@ -129,7 +128,7 @@ Selection decide(json_object* obj) {
         return {Action::clarify};
     if (activity != "ceramics" || !size)
         return {Action::clarify};
-    if ((!date.empty() && date != session_date && date != session_date.substr(5)) ||
+    if ((!date.empty() && date != demo_session_date && date != demo_session_date.substr(5)) ||
         (!time.empty() && time != "17:00"))
         return {Action::no_session};
     return {Action::search, static_cast<int>(group)};

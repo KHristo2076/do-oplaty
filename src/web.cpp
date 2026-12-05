@@ -239,10 +239,17 @@ std::string page_header(const std::string& studio_name, long long id = 0) {
     return html + "</header>";
 }
 
+struct ManualChoice {
+    std::string date;
+    std::string party;
+    const char* date_error = nullptr;
+    const char* party_error = nullptr;
+};
+
 std::string search_html(const std::string& csrf, const std::string& flag,
                         const std::string& studio_name, long long previous,
                         std::optional<long long> replace_current = {},
-                        std::string_view submitted = {}) {
+                        std::string_view submitted = {}, const ManualChoice& manual = {}) {
     std::string html = page_header(studio_name) +
                        "<section class='card search-card' aria-labelledby='title'><h1 "
                        "id='title'>Подобрать мастер-класс</h1>";
@@ -261,8 +268,6 @@ std::string search_html(const std::string& csrf, const std::string& flag,
         notice = "Лимит свободных запросов исчерпан. Можно выбрать сеанс вручную.";
     else if (flag == "manual")
         notice = "Сервис поиска временно недоступен. Можно выбрать сеанс вручную.";
-    else if (flag == "group")
-        notice = "Выберите от одного до трёх участников.";
     else if (flag == "input")
         notice = "Введите короткий запрос в одну строку.";
     if (*notice)
@@ -284,22 +289,33 @@ std::string search_html(const std::string& csrf, const std::string& flag,
     html += "><p id='query-hint'>Контактные данные не нужны.</p><button class='primary'>Найти "
             "занятие</button></form>";
     if (replace_current) {
-        const bool expand = *notice != 0;
+        const bool expand = *notice || manual.date_error || manual.party_error;
         html += std::string("<details class='manual-choice'") + (expand ? " open" : "") +
                 "><summary>Выбрать вручную</summary><form method='post' action='/choose' "
-                "class='search-form'>";
+                "class='search-form' novalidate>";
     } else {
-        html += "<form method='post' action='/choose' class='search-form manual'><h2>Выбрать "
-                "вручную</h2>";
+        html += "<form method='post' action='/choose' class='search-form manual' novalidate>"
+                "<h2>Выбрать вручную</h2>";
     }
-    html +=
-        token +
-        "<p>Керамика для семьи · 5 декабря, 17:00 МСК</p>"
-        "<label for='party'>Число участников</label><select id='party' name='party_size' required>"
-        "<option value='' disabled selected>Выберите количество</option><option value='1'>1 "
-        "участник</option>"
-        "<option value='2'>2 участника</option><option value='3'>3 участника</option></select>"
-        "<button class='secondary'>Посмотреть стоимость</button></form>";
+    html += token + "<label for='session-date'>Дата</label>"
+                    "<input type='date' id='session-date' name='session_date' required value='" +
+            escape_html(manual.date) + "'";
+    if (manual.date_error)
+        html += " aria-invalid='true' aria-describedby='session-date-error'>"
+                "<p class='field-error' id='session-date-error' role='alert'>" +
+                std::string(manual.date_error) + "</p>";
+    else
+        html += '>';
+    html += "<label for='party'>Число участников</label>"
+            "<input type='text' id='party' name='party_size' inputmode='numeric' required value='" +
+            escape_html(manual.party) + "'";
+    if (manual.party_error)
+        html += " aria-invalid='true' aria-describedby='party-error'>"
+                "<p class='field-error' id='party-error' role='alert'>" +
+                std::string(manual.party_error) + "</p>";
+    else
+        html += '>';
+    html += "<button class='secondary'>Посмотреть стоимость</button></form>";
     if (replace_current)
         html += "</details>";
     if (previous)
@@ -492,7 +508,7 @@ void configure_web(httplib::Server& server, std::string shop,
     server.Get("/order", show);
     if (repeat_booking)
         server.Get("/welcome", show);
-    server.Get("/search", [repeat_booking](const auto&, auto& res) {
+    server.Get(R"(/(?:search|choose))", [repeat_booking](const auto&, auto& res) {
         res.set_redirect(repeat_booking ? "/welcome" : "/", 303);
     });
     if (interpret) {
@@ -509,14 +525,14 @@ void configure_web(httplib::Server& server, std::string shop,
                 (req.get_param_value_count("replace_current") != 1 ||
                  (replace_current == 0 && req.get_param_value("replace_current") != "0")))
                 return message(res, 400, "Некорректный номер заказа.");
-            const std::string search_page = welcome ? "/welcome?search=" : "/?search=";
             auto previous = public_demo && !welcome ? read_id(req, "previous") : 0;
             const auto report = [&](int status, const char* reason,
-                                    std::string_view safe_query = {}) {
+                                    std::string_view safe_query = {},
+                                    const ManualChoice& manual = {}) {
                 res.status = status;
                 res.set_content(search_html(csrf, reason, studio_name, previous,
                                             welcome ? std::optional{replace_current} : std::nullopt,
-                                            safe_query),
+                                            safe_query, manual),
                                 "text/html; charset=utf-8");
             };
             const bool search = req.path == "/search";
@@ -537,17 +553,26 @@ void configure_web(httplib::Server& server, std::string shop,
                         call_interpreter = allow_search(*db, studio.id, owner);
                 }
             }
-            const std::string restore = previous ? "&previous=" + std::to_string(previous) : "";
+            ManualChoice manual;
             int party = 0;
             if (!search) {
-                const auto raw = req.get_param_value("party_size");
-                if (req.get_param_value_count("party_size") != 1 || raw.size() != 1 ||
-                    raw[0] < '1' || raw[0] > '3') {
-                    if (previous || welcome)
-                        return res.set_redirect(search_page + "group" + restore, 303);
-                    return message(res, 400, "Выберите от одного до трёх участников.");
-                }
-                party = raw[0] - '0';
+                manual.date = req.get_param_value("session_date");
+                manual.party = req.get_param_value("party_size");
+                if (manual.date.empty())
+                    manual.date_error = "Выберите дату в календаре.";
+                else if (req.get_param_value_count("session_date") != 1 ||
+                         manual.date != demo_session_date)
+                    manual.date_error = "На эту дату сеанса нет. Выберите 5 декабря.";
+                const auto count = read_id(req, "party_size");
+                if (count < 1 || count > 3)
+                    manual.party_error = "Введите целое число от 1 до 3.";
+                if (!valid_line(manual.date, 10))
+                    manual.date.clear();
+                if (!valid_line(manual.party, 32))
+                    manual.party.clear();
+                if (manual.date_error || manual.party_error)
+                    return report(422, "", {}, manual);
+                party = static_cast<int>(count);
             } else {
                 auto selection = call_interpreter ? try_search(interpret, query) : std::nullopt;
                 if (!selection) {
@@ -569,9 +594,12 @@ void configure_web(httplib::Server& server, std::string shop,
             auto db = connect();
             const auto id = issue_available_quote(*db, studio.id, owner, studio.session_id, party,
                                                   public_demo, replace_current);
-            if (!id && search)
+            if (id)
+                return res.set_redirect("/", 303);
+            if (search)
                 return report(422, "full", query);
-            res.set_redirect(id ? "/" : search_page + "full" + restore, 303);
+            manual.party_error = "На эту дату недостаточно свободных мест для вашей группы.";
+            report(422, "", {}, manual);
         };
         server.Post("/search", choose);
         server.Post("/choose", choose);

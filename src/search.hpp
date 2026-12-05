@@ -6,6 +6,8 @@
 
 namespace booking {
 
+inline constexpr std::string_view demo_session_date = "2026-12-05";
+
 struct Selection {
     enum class Action { search, clarify, unavailable, no_session };
     Action action;

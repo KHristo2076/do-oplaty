@@ -300,6 +300,7 @@ button, .button {
 
 .search-form {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 10px;
 }
 
@@ -308,8 +309,9 @@ button, .button {
   font-weight: 600;
 }
 
-.search-form input[type="text"], .search-form select {
+.search-form input[type="text"], .search-form input[type="date"] {
   width: 100%;
+  min-width: 0;
   min-height: 46px;
   padding: 10px 12px;
   border: 1px solid #cdbdae;
@@ -318,6 +320,14 @@ button, .button {
   background: #fffefa;
   font: inherit;
   font-size: 16px;
+}
+
+.search-form input:focus-visible {
+  border-color: var(--accent);
+}
+
+.search-form input[aria-invalid="true"] {
+  border-color: #893d2e;
 }
 
 .search-form.manual {
@@ -340,6 +350,11 @@ button, .button {
   font-size: 14px;
   line-height: 1.5;
   color: var(--muted);
+}
+
+.search-form .field-error {
+  margin-top: -4px;
+  color: #893d2e;
 }
 
 .manual-choice {

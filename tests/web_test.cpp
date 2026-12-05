@@ -52,6 +52,34 @@ std::string hidden(const std::string& html, const std::string& name) {
     return html.substr(pos, html.find('\'', pos) - pos);
 }
 
+constexpr auto session_date = "2026-12-05";
+
+std::string control(const std::string& page, const std::string& id) {
+    const auto at = page.find("id='" + id + "'");
+    require(at != std::string::npos, "expected form control ID");
+    const auto start = page.rfind('<', at);
+    return page.substr(start, page.find('>', at) - start + 1);
+}
+
+std::string manual_error(httplib::Client& client, const httplib::Headers& headers,
+                         const httplib::Params& fields) {
+    auto res = client.Post("/choose", headers, fields);
+    require(res && res->status == 422 && !res->has_header("Location") &&
+                res->get_header_value("Content-Type") == "text/html; charset=utf-8" &&
+                res->body.find("action='/choose'") != std::string::npos,
+            "invalid manual values render the editable form without a redirect");
+    return res->body;
+}
+
+void require_field_error(const std::string& page, const std::string& id) {
+    const auto tag = control(page, id);
+    const auto error_id = id + "-error";
+    require(tag.find("aria-invalid='true'") != std::string::npos &&
+                tag.find(error_id) != std::string::npos &&
+                page.find("id='" + error_id + "'") != std::string::npos,
+            "invalid input refers to its field error");
+}
+
 std::string search_response(httplib::Client& client, const httplib::Headers& headers,
                             const httplib::Params& params, int status) {
     const auto result = client.Post("/search", headers, params);
@@ -77,9 +105,7 @@ struct Browser {
 Browser open(httplib::Client& client, bool public_demo = false, bool search_page = false,
              const std::string& path = "/") {
     const auto response = client.Get(path);
-    require(response && response->status == 200 &&
-                response->body.find("Керамика для семьи") != std::string::npos,
-            "open studio page");
+    require(response && response->status == 200, "open studio page");
     if (search_page)
         require((response->body.find("Хочу на керамику втроём") != std::string::npos) ==
                         (path != "/welcome") &&
@@ -87,7 +113,9 @@ Browser open(httplib::Client& client, bool public_demo = false, bool search_page
                     response->body.find("order_id") == std::string::npos,
                 "first visit offers both search and manual choice");
     else
-        require(response->body.find("6 000 ₽") != std::string::npos, "quoted price");
+        require(response->body.find("Керамика для семьи") != std::string::npos &&
+                    response->body.find("6 000 ₽") != std::string::npos,
+                "quoted session and price");
     require(response->get_header_value("Referrer-Policy") == "same-origin",
             "browser can send own origin on form submission");
     if (public_demo && !search_page)
@@ -266,7 +294,15 @@ void test_welcome(httplib::Client& client, const std::string& origin,
     require(welcome.find("action='/search'") != std::string::npos &&
                 welcome.find("action='/choose'") != std::string::npos &&
                 welcome.find("href='" + old_url + "'") == std::string::npos &&
-                welcome.find("placeholder=") == std::string::npos &&
+                control(welcome, "query").find("placeholder=") == std::string::npos &&
+                welcome.find("Керамика для семьи · 5 декабря, 17:00 МСК") == std::string::npos &&
+                control(welcome, "session-date").find("type='date'") != std::string::npos &&
+                control(welcome, "session-date").find("name='session_date'") != std::string::npos &&
+                welcome.find("for='session-date'") != std::string::npos &&
+                control(welcome, "party").find("type='text'") != std::string::npos &&
+                control(welcome, "party").find("inputmode='numeric'") != std::string::npos &&
+                control(welcome, "party").find("name='party_size'") != std::string::npos &&
+                welcome.find("for='party'") != std::string::npos &&
                 welcome.find("<details class='manual-choice'><summary>Выбрать вручную</summary>") !=
                     std::string::npos &&
                 hidden(welcome, "replace_current") == visitor.id,
@@ -279,16 +315,25 @@ void test_welcome(httplib::Client& client, const std::string& origin,
                 error.find("value='Хочу на керамику'") != std::string::npos &&
                 hidden(error, "replace_current") == visitor.id,
             "clarification retains editable text and the active invitation");
-    require(post("/choose",
-                 {{"csrf", visitor.csrf}, {"party_size", "9"}, {"replace_current", visitor.id}}) ==
-                "/welcome?search=group",
-            "invalid choice stays on invitation");
+    const auto invalid = manual_error(client, headers,
+                                      {{"csrf", visitor.csrf},
+                                       {"session_date", session_date},
+                                       {"party_size", "4"},
+                                       {"replace_current", visitor.id}});
+    require_field_error(invalid, "party");
+    require(hidden(invalid, "replace_current") == visitor.id &&
+                invalid.find("<details class='manual-choice' open") != std::string::npos &&
+                control(invalid, "session-date").find("value='2026-12-05'") != std::string::npos &&
+                hidden(body("/"), "order_id") == visitor.id,
+            "failed manual replacement reopens the calendar and retains the current quote");
     require(post("/search", {{"csrf", visitor.csrf}, {"query", "Хочу на керамику вдвоём"}}) ==
                     "/" &&
                 hidden(body("/"), "order_id") == visitor.id,
             "ordinary search preserves pending quote");
-    const httplib::Params second{
-        {"csrf", visitor.csrf}, {"party_size", "2"}, {"replace_current", visitor.id}};
+    const httplib::Params second{{"csrf", visitor.csrf},
+                                 {"session_date", session_date},
+                                 {"party_size", "2"},
+                                 {"replace_current", visitor.id}};
     require(post("/choose", second) == "/", "replace on explicit valid choice");
     const auto next = body("/");
     const auto next_id = hidden(next, "order_id");
@@ -419,13 +464,28 @@ void test_search_routes() {
     require(foreign && foreign->status == 404 && masked && masked->status == 200 &&
                 masked->body.find("class='return-link'") == std::string::npos,
             "historical links are private");
-    auto choose = [&](const std::string& size) {
-        return client.Post("/choose", other.headers(origin),
-                           httplib::Params{{"party_size", size}, {"csrf", other.csrf}});
+    const auto other_headers = other.headers(origin);
+    const auto choice = [&](const std::string& date, const std::string& size) {
+        return httplib::Params{{"csrf", other.csrf}, {"session_date", date}, {"party_size", size}};
     };
-    auto out_of_range = choose("4");
-    require(out_of_range && out_of_range->status == 400, "manual group range");
-    auto single = choose("1");
+    for (const auto* date : {"", "2026-12-23"}) {
+        auto page = manual_error(client, other_headers, choice(date, "2"));
+        require_field_error(page, "session-date");
+        require(control(page, "party").find("value='2'") != std::string::npos &&
+                    control(page, "party").find("aria-invalid='true'") == std::string::npos,
+                "date error keeps a valid group size");
+    }
+    for (const auto* size : {"", "4", "1.5", "двое"}) {
+        auto page = manual_error(client, other_headers, choice(session_date, size));
+        require_field_error(page, "party");
+        require(control(page, "session-date").find("value='2026-12-05'") != std::string::npos &&
+                    control(page, "session-date").find("aria-invalid='true'") == std::string::npos,
+                "party error keeps a valid session date");
+    }
+    const auto empty = manual_error(client, other_headers, choice("", ""));
+    require_field_error(empty, "session-date");
+    require_field_error(empty, "party");
+    auto single = client.Post("/choose", other_headers, choice(session_date, "1"));
     auto one = client.Get("/", other.headers(origin));
     require(single && single->status == 303 && one &&
                 one->body.find("2 000 ₽") != std::string::npos &&
@@ -453,24 +513,26 @@ void test_search_routes() {
         {{"csrf", visitor.csrf}, {"previous", hidden(one->body, "order_id")}, {"query", ""}}, 422);
     require(foreign_search.find("class='return-link'") == std::string::npos,
             "search feedback does not link another owner's archived booking");
-    auto manual_error = client.Post(
-        "/choose", headers,
-        httplib::Params{{"csrf", visitor.csrf}, {"previous", visitor.id}, {"party_size", ""}});
-    require(manual_error && manual_error->status == 303 &&
-                manual_error->get_header_value("Location").ends_with("&previous=" + visitor.id),
-            "invalid manual choice preserves previous ID");
-    auto retry_page = client.Get(manual_error->get_header_value("Location"), headers);
-    require(retry_page && retry_page->body.find("class='return-link' href='" + archived_url +
-                                                "'") != std::string::npos,
-            "previous order accessible after manual form error");
+    const auto retry_page = manual_error(client, headers,
+                                         {{"csrf", visitor.csrf},
+                                          {"previous", visitor.id},
+                                          {"session_date", session_date},
+                                          {"party_size", ""}});
+    require_field_error(retry_page, "party");
+    require(hidden(retry_page, "previous") == visitor.id &&
+                retry_page.find("class='return-link' href='" + archived_url + "'") !=
+                    std::string::npos,
+            "previous order remains accessible from the editable manual form");
     auto historic = client.Get(archived_url, headers);
     require(historic && historic->body.find("Запись подтверждена") != std::string::npos &&
                 historic->body.find("action='/start'") == std::string::npos &&
                 historic->body.find("Вернуться к поиску") != std::string::npos,
             "paid card survives release");
-    auto next_quote = client.Post(
-        "/choose", headers,
-        httplib::Params{{"csrf", visitor.csrf}, {"previous", visitor.id}, {"party_size", "3"}});
+    auto next_quote = client.Post("/choose", headers,
+                                  httplib::Params{{"csrf", visitor.csrf},
+                                                  {"previous", visitor.id},
+                                                  {"session_date", session_date},
+                                                  {"party_size", "3"}});
     auto next = client.Get("/", headers);
     require(next_quote && next_quote->status == 303 && next && next->status == 200,
             "begin a distinct quote");
@@ -505,8 +567,7 @@ void test_limited_search_routes() {
     using Action = booking::Selection::Action;
     constexpr auto origin = "https://book.example.test";
     constexpr auto shop = "search-limit-fixture";
-    const std::string natural =
-        "Хотим втроём полепить из глины 5 декабря в 17:00";
+    const std::string natural = "Хотим втроём полепить из глины 5 декабря в 17:00";
     const std::string missing_session = "Хотим втроём полепить из глины 23 декабря в 17:00";
     const std::string unsupported =
         "Хотим всей сеьей из 10 человек по прыгать с паращутом 5 декабря в 13:00";
