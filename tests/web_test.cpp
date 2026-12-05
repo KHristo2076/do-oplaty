@@ -60,7 +60,7 @@ struct Browser {
     httplib::Params form() const { return {{"csrf", csrf}, {"order_id", id}}; }
 };
 
-Browser open(httplib::Client& client) {
+Browser open(httplib::Client& client, bool public_demo = false) {
     const auto response = client.Get("/");
     require(response && response->status == 200 &&
                 response->body.find("Керамика для семьи") != std::string::npos &&
@@ -68,10 +68,17 @@ Browser open(httplib::Client& client) {
             "open quoted order");
     require(response->get_header_value("Referrer-Policy") == "same-origin",
             "browser can send own origin on form submission");
+    if (public_demo)
+        require(response->body.find("Тестовый магазин ЮKassa") != std::string::npos &&
+                    response->body.find("реквизиты тестовой карты") != std::string::npos,
+                "public checkout identifies its test store before confirmation");
     Browser browser{"", hidden(response->body, "csrf"), hidden(response->body, "order_id")};
     for (const auto& [key, value] : response->headers) {
         if (key != "Set-Cookie")
             continue;
+        require((value.find("; Secure") != std::string::npos) == public_demo &&
+                    value.starts_with("__Host-") == public_demo,
+                "cookie scope matches the configured transport");
         if (!browser.cookies.empty())
             browser.cookies += "; ";
         browser.cookies += value.substr(0, value.find(';'));
@@ -81,6 +88,61 @@ Browser open(httplib::Client& client) {
     }
     return browser;
 }
+
+// Emulate the approved TLS proxy over loopback and complete two independent
+// reservations. Both browsers keep their own cookies, order and three seats.
+void test_public_routes() {
+    constexpr auto shop = "jury-test-shop";
+    const std::string origin = "https://jury.example.test";
+    LocalServer app;
+    std::atomic<int> creates = 0;
+    booking::configure_web(
+        app.server, shop,
+        [&](long long amount, long long id) {
+            require(amount == 600000, "jury quote amount");
+            ++creates;
+            return booking::Payment{"jury-" + std::to_string(id),
+                                    "https://example.invalid/test-payment",
+                                    "pending",
+                                    amount,
+                                    "RUB",
+                                    shop};
+        },
+        [&](const std::string& id) {
+            return booking::Payment{id, {}, "succeeded", 600000, "RUB", shop};
+        },
+        "https://JURY.EXAMPLE.TEST:443");
+    const int port = app.server.bind_to_any_port("127.0.0.1");
+    require(port > 0, "bind public proxy fixture on loopback");
+    app.worker = std::thread([&] { app.server.listen_after_bind(); });
+    app.server.wait_until_ready();
+    httplib::Client client("127.0.0.1", port);
+    auto rejected = client.Get("/", httplib::Headers{{"X-Forwarded-Host", "jury.example.test"},
+                                                     {"X-Forwarded-Proto", "https"}});
+    require(rejected && rejected->status == 403, "forwarded headers cannot select public origin");
+    client.set_default_headers({{"Host", "jury.example.test"}});
+    const auto first = open(client, true);
+    const auto second = open(client, true);
+    require(first.id != second.id, "each juror gets an independent quote");
+    const auto foreign =
+        client.Post("/confirm", first.headers("http://jury.example.test"), first.form());
+    require(foreign && foreign->status == 403 && creates == 0,
+            "public form requires exact HTTPS origin");
+    for (const auto& visitor : {first, second}) {
+        auto confirmed = client.Post("/confirm", visitor.headers(origin), visitor.form());
+        require(confirmed && confirmed->status == 303, "confirm isolated jury quote");
+        auto card = client.Get("/", visitor.headers(origin));
+        require(card && card->status == 200 && hidden(card->body, "order_id") == visitor.id &&
+                    card->body.find("В резерве мест: 3") != std::string::npos,
+                "independent three-seat reservations");
+        auto checked = client.Post("/check", visitor.headers(origin), visitor.form());
+        auto paid = client.Get("/", visitor.headers(origin));
+        require(checked && checked->status == 303 && paid &&
+                    paid->body.find("Запись подтверждена") != std::string::npos,
+                "independent completed order");
+    }
+    require(creates == 2, "one provider creation per browser");
+}
 } // namespace
 
 // Exercise the real HTTP handlers against the temporary database. Only the two
@@ -89,6 +151,11 @@ void test_web() {
     expect_startup_failure({});
     expect_startup_failure(
         {"YOOKASSA_MCP_TOKEN=fixture", "YOOKASSA_SHOP_ID=fixture", "DO_OPLATY_PORT=invalid"});
+    for (const auto* invalid :
+         {"http://jury.example.test", "https://jury.example.test/path",
+          "https://user@jury.example.test", "https://jury.example.test:99999"})
+        expect_startup_failure({"YOOKASSA_MCP_TOKEN=fixture", "YOOKASSA_SHOP_ID=fixture",
+                                "DO_OPLATY_PUBLIC_ORIGIN=" + std::string(invalid)});
     std::unique_ptr<PGconn, decltype(&PQfinish)> db(PQconnectdb(""), PQfinish);
     require(db && PQstatus(db.get()) == CONNECTION_OK &&
                 std::string_view(PQhost(db.get())).starts_with("/tmp/do-oplaty-pg."),
@@ -188,4 +255,5 @@ void test_web() {
                 unknown.find("Обновить карточку") != std::string::npos &&
                 body("/", other.headers(origin)) == unknown && creates == 2 && checks == 2,
             "an unknown payment keeps reserved seats and offers a read-only refresh");
+    test_public_routes();
 }

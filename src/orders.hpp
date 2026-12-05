@@ -40,6 +40,11 @@ using GetPayment = std::function<Payment(const std::string& payment_id)>;
 long long issue_quote(PGconn& db, const std::string& studio, const std::string& owner,
                       long long session_id, int party_size);
 
+// Creates one private three-seat session per demo visitor, priced from the template.
+// Reopening the same selection reuses its original order, including after payment.
+long long issue_demo_quote(PGconn& db, const std::string& studio, const std::string& owner,
+                           long long template_session_id, int party_size);
+
 Confirmation order_card(PGconn& db, const std::string& studio, const std::string& owner,
                         long long order_id, const std::string& shop);
 

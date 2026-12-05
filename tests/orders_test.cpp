@@ -420,6 +420,58 @@ void test_invalid_creation(PGconn& db) {
     expect(card.status == Status::reconciling && card.payment_id.empty(),
            "another order cannot bind an existing shop payment");
 }
+void test_demo_sessions(PGconn& db) {
+    using booking::issue_demo_quote;
+    execute(db,
+            "INSERT INTO sessions(id,studio,available,price_kopecks) VALUES (9,'demo',0,200000)");
+    auto other = connect();
+    std::promise<void> start;
+    const auto gate = start.get_future().share();
+    const auto open = [&](PGconn& connection) {
+        expect(gate.wait_for(3s) == std::future_status::ready, "visitor start timed out");
+        return issue_demo_quote(connection, "demo", "visitor-one", 9, 3);
+    };
+    auto tab_one = std::async(std::launch::async, [&] { return open(db); });
+    auto tab_two = std::async(std::launch::async, [&] { return open(*other); });
+    start.set_value();
+    const auto first = tab_one.get();
+    expect(first > 0 && first == tab_two.get(), "parallel tabs must reopen one visitor order");
+    const auto second = issue_demo_quote(db, "demo", "visitor-two", 9, 3);
+    expect(second > 0 && second != first, "different visitors need independent orders");
+
+    const auto first_card = booking::order_card(db, "demo", "visitor-one", first, "shop-a");
+    const auto second_card = booking::order_card(db, "demo", "visitor-two", second, "shop-a");
+    expect(first_card.session_id != second_card.session_id && first_card.session_id != 9 &&
+               second_card.session_id != 9 && first_card.total_kopecks == 600000 &&
+               second_card.total_kopecks == 600000,
+           "each quote gets a separately priced session");
+    expect(issue_demo_quote(db, "demo", "visitor-one", 9, 1) == 0 &&
+               issue_demo_quote(db, "demo", "visitor-many", 9, 4) == 0 &&
+               issue_demo_quote(db, "other", "outsider", 9, 3) == 0 &&
+               issue_demo_quote(db, "demo", "outsider", first_card.session_id, 3) == 0 &&
+               booking::issue_quote(db, "demo", "outsider", second_card.session_id, 3) == 0,
+           "changed selection, another studio or a visitor session cannot issue a new quote");
+    expect_row(db, "SELECT count(*)=2 AND sum(available)=6 FROM sessions WHERE demo_template_id=9",
+               "each demonstration starts with three seats even when the template is exhausted");
+
+    const auto buy = [&](const std::string& owner, long long id) {
+        return booking::confirm(db, "demo", owner, id, "shop-a",
+                                [&](long long total) { return pending(total, owner); });
+    };
+    auto one = buy("visitor-one", first);
+    auto two = buy("visitor-two", second);
+    expect(one.status == Status::pending && two.status == Status::pending &&
+               one.reserved_seats == 3 && two.reserved_seats == 3 &&
+               one.payment_id != two.payment_id,
+           "both visitors may reserve all seats independently");
+    expect(issue_demo_quote(*other, "demo", "visitor-one", 9, 3) == first &&
+               issue_demo_quote(*other, "demo", "visitor-two", 9, 3) == second,
+           "reopened orders must keep their active payment attempts");
+    expect_row(db, "SELECT count(*)=2 AND sum(available)=0 FROM sessions WHERE demo_template_id=9",
+               "reloading a paid or reserved demo must never allocate more seats");
+    expect_row(db, "SELECT available=0 FROM sessions WHERE id=9",
+               "template inventory is unchanged");
+}
 } // namespace
 
 int main() {
@@ -433,6 +485,7 @@ int main() {
         test_unknown_outcome(*db);
         test_payment_lifecycle(*db);
         test_invalid_creation(*db);
+        test_demo_sessions(*db);
         test_web();
         test_yookassa();
         std::cout << "Order confirmation integration tests passed\n";

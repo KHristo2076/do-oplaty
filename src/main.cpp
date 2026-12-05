@@ -23,6 +23,7 @@ int main() {
             return 1;
         }
     }
+    const char* public_origin = std::getenv("DO_OPLATY_PUBLIC_ORIGIN");
     try {
         booking::YooKassa provider(token, shop);
         httplib::Server server;
@@ -31,9 +32,14 @@ int main() {
             [&](long long total, long long id) {
                 return provider.create(total, "Запись, заказ № " + std::to_string(id));
             },
-            [&](const std::string& id) { return provider.get(id); });
+            [&](const std::string& id) { return provider.get(id); },
+            public_origin ? public_origin : "");
         if (server.listen("127.0.0.1", port))
             return 0;
+    } catch (const std::invalid_argument&) {
+        std::cerr << "Invalid web application configuration. Check the public HTTPS origin and "
+                     "test store settings.\n";
+        return 1;
     } catch (const std::exception&) {
     }
     std::cerr << "Could not start the local web application.\n";

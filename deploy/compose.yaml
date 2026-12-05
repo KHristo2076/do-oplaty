@@ -1,0 +1,68 @@
+name: do-oplaty
+services:
+  database:
+    image: postgres:16-bookworm
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: do_oplaty
+      POSTGRES_PASSWORD: ${DATABASE_ADMIN_PASSWORD:?}
+      POSTGRES_INITDB_ARGS: --auth-local=scram-sha-256 --auth-host=scram-sha-256
+    command: ["postgres", "-c", "listen_addresses=", "-c", "max_connections=30"]
+    volumes:
+      - data:/var/lib/postgresql/data
+      - socket:/var/run/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d do_oplaty"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+    logging: &logs
+      driver: json-file
+      options:
+        max-size: 3m
+        max-file: "2"
+  migrate:
+    image: postgres:16-bookworm
+    depends_on:
+      database:
+        condition: service_healthy
+    environment:
+      PGHOST: /var/run/postgresql
+      PGDATABASE: do_oplaty
+      PGUSER: postgres
+      PGPASSWORD: ${DATABASE_ADMIN_PASSWORD:?}
+      APP_DB_PASSWORD: ${DATABASE_APP_PASSWORD:?}
+    volumes:
+      - socket:/var/run/postgresql:ro
+      - ../db:/bundle/db:ro
+      - ./bootstrap.sql:/bundle/deploy/bootstrap.sql:ro
+    entrypoint: ["psql", "-X", "-v", "ON_ERROR_STOP=1", "-f", "/bundle/deploy/bootstrap.sql"]
+    logging: *logs
+  web:
+    image: ${DO_OPLATY_IMAGE:-do-oplaty:demo}
+    build:
+      context: ..
+    network_mode: host
+    restart: unless-stopped
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    environment:
+      PGHOST: /var/run/postgresql
+      PGDATABASE: do_oplaty
+      PGUSER: do_oplaty_web
+      PGPASSWORD: ${DATABASE_APP_PASSWORD:?}
+      PGCONNECT_TIMEOUT: 5
+      DO_OPLATY_PORT: ${DO_OPLATY_PORT:-18091}
+      DO_OPLATY_PUBLIC_ORIGIN: ${DO_OPLATY_PUBLIC_ORIGIN:?}
+      YOOKASSA_SHOP_ID: ${YOOKASSA_SHOP_ID:?}
+      YOOKASSA_MCP_TOKEN: ${YOOKASSA_MCP_TOKEN:?}
+    volumes:
+      - socket:/var/run/postgresql:ro
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    logging: *logs
+volumes:
+  data:
+  socket:

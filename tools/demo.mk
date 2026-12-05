@@ -21,6 +21,9 @@ demo-db:
 	elif test "$$(sql -Atc "SELECT to_regclass('public.demo_quotes') IS NULL")" = t; then \
 		sql -f db/migrations/002_payments.sql >/dev/null; \
 	fi; \
+	if test "$$(sql -Atc "SELECT to_regclass('public.demo_session_id_seq') IS NULL")" = t; then \
+		sql -f db/migrations/003_demo_sessions.sql >/dev/null; \
+	fi; \
 	sql -c "INSERT INTO sessions (id, studio, available, price_kopecks) VALUES (891001, 'krug', 3, 200000) ON CONFLICT (id) DO NOTHING"
 
 demo: build demo-db

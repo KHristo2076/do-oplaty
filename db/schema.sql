@@ -34,3 +34,4 @@ CREATE TABLE payment_attempts (
 COMMIT;
 
 \ir migrations/002_payments.sql
+\ir migrations/003_demo_sessions.sql

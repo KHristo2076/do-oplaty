@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <charconv>
+#include <curl/curl.h>
 #include <fstream>
 #include <httplib.h>
 #include <memory>
@@ -12,8 +13,29 @@
 namespace booking {
 namespace {
 using Db = std::unique_ptr<PGconn, decltype(&PQfinish)>;
-constexpr std::string_view owner_cookie = "do_oplaty_owner";
-constexpr std::string_view csrf_cookie = "do_oplaty_csrf";
+std::string trusted_origin(std::string origin) {
+    if (origin.empty())
+        return {};
+    constexpr std::string_view scheme = "https://";
+    if (!origin.starts_with(scheme))
+        throw std::invalid_argument("HTTPS origin required");
+    auto authority = std::string_view(origin).substr(scheme.size());
+    if (authority.empty() || authority.size() > 259 || authority.back() == ':' ||
+        authority.find_first_not_of(
+            "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.:-[]") !=
+            authority.npos)
+        throw std::invalid_argument("Invalid public authority");
+    std::unique_ptr<CURLU, decltype(&curl_url_cleanup)> url(curl_url(), curl_url_cleanup);
+    if (!url ||
+        curl_url_set(url.get(), CURLUPART_URL, origin.c_str(), CURLU_DISALLOW_USER) != CURLUE_OK)
+        throw std::invalid_argument("Invalid public URL");
+    for (char& c : origin)
+        if (c >= 'A' && c <= 'Z')
+            c = static_cast<char>(c + ('a' - 'A'));
+    if (origin.ends_with(":443"))
+        origin.resize(origin.size() - 4);
+    return origin;
+}
 
 Db connect() {
     Db db(PQconnectdb("connect_timeout=4"), PQfinish);
@@ -60,13 +82,14 @@ std::string cookie(const httplib::Request& request, std::string_view name) {
 }
 
 std::string ensure_cookie(const httplib::Request& request, httplib::Response& response,
-                          std::string_view name) {
+                          std::string_view name, bool secure) {
     auto value = cookie(request, name);
     if (value.empty()) {
         value = random_token();
         response.set_header("Set-Cookie",
                             std::string(name) + "=" + value +
-                                "; Path=/; HttpOnly; SameSite=Strict; Max-Age=2592000");
+                                "; Path=/; HttpOnly; SameSite=Strict; Max-Age=2592000" +
+                                (secure ? "; Secure" : ""));
     }
     return value;
 }
@@ -122,7 +145,7 @@ std::string pay_link(const std::string& url) {
 }
 
 std::string card_html(const Confirmation& card, long long id, const std::string& csrf,
-                      const std::string& notice) {
+                      const std::string& notice, bool public_demo) {
     const auto [state, seats] = describe(card.status);
     std::string html =
         "<!doctype html><html lang='ru'><head><meta charset='utf-8'>"
@@ -143,6 +166,13 @@ std::string card_html(const Confirmation& card, long long id, const std::string&
     if (card.status == Status::pending)
         html +=
             "<p class='notice'>В резерве мест: " + std::to_string(card.reserved_seats) + ".</p>";
+    if (public_demo)
+        html +=
+            "<p class='notice'><strong>Тестовый магазин ЮKassa.</strong> Для оплаты используйте "
+            "только <a "
+            "href='https://yookassa.ru/developers/payment-acceptance/testing-and-going-live/"
+            "testing' "
+            "target='_blank' rel='noopener noreferrer'>реквизиты тестовой карты</a>.</p>";
     const bool unknown_payment = card.status == Status::reconciling && card.payment_id.empty();
     if (unknown_payment) {
         html += "<p class='notice'>";
@@ -184,7 +214,11 @@ const char* notice_for(const std::string& flag) {
 
 void configure_web(httplib::Server& server, std::string shop,
                    std::function<Payment(long long amount_kopecks, long long order_id)> create,
-                   std::function<Payment(const std::string&)> get) {
+                   std::function<Payment(const std::string&)> get, std::string public_origin) {
+    const auto origin = trusted_origin(std::move(public_origin));
+    const bool public_demo = !origin.empty();
+    const std::string owner_cookie = public_demo ? "__Host-do_oplaty_owner" : "do_oplaty_owner";
+    const std::string csrf_cookie = public_demo ? "__Host-do_oplaty_csrf" : "do_oplaty_csrf";
     server.new_task_queue = [] { return new httplib::ThreadPool(4, 4, 16); };
     server.set_payload_max_length(4096);
     server.set_read_timeout(5);
@@ -195,13 +229,17 @@ void configure_web(httplib::Server& server, std::string shop,
          {"X-Content-Type-Options", "nosniff"},
          {"Content-Security-Policy", "default-src 'none'; style-src 'self'; form-action 'self'; "
                                      "base-uri 'none'; frame-ancestors 'none'"}});
-    server.set_pre_routing_handler([](const httplib::Request& req, httplib::Response& res) {
+    server.set_pre_routing_handler([origin](const httplib::Request& req, httplib::Response& res) {
         const auto host = req.get_header_value("Host");
         const auto port = std::to_string(req.local_port);
-        const bool local = host == "127.0.0.1:" + port || host == "localhost:" + port;
-        if (req.get_header_value_count("Host") != 1 || !local ||
-            (req.method == "POST" && (req.get_header_value_count("Origin") != 1 ||
-                                      req.get_header_value("Origin") != "http://" + host))) {
+        const bool valid_host = origin.empty()
+                                    ? (host == "127.0.0.1:" + port || host == "localhost:" + port)
+                                    : "https://" + host == origin;
+        const auto expected = origin.empty() ? "http://" + host : origin;
+        const bool needs_origin = req.method == "POST" || req.has_header("Origin");
+        if (req.get_header_value_count("Host") != 1 || !valid_host ||
+            (needs_origin && (req.get_header_value_count("Origin") != 1 ||
+                              req.get_header_value("Origin") != expected))) {
             message(res, 403, "Источник запроса не подтверждён.");
             return httplib::Server::HandlerResponse::Handled;
         }
@@ -213,11 +251,13 @@ void configure_web(httplib::Server& server, std::string shop,
     server.Get("/card.css", [](const auto&, auto& res) {
         res.set_file_content("web/card.css", "text/css; charset=utf-8");
     });
-    server.Get("/", [shop](const httplib::Request& req, httplib::Response& res) {
-        const auto owner = ensure_cookie(req, res, owner_cookie);
-        const auto csrf = ensure_cookie(req, res, csrf_cookie);
+    server.Get("/", [shop, public_demo, owner_cookie, csrf_cookie](const httplib::Request& req,
+                                                                   httplib::Response& res) {
+        const auto owner = ensure_cookie(req, res, owner_cookie, public_demo);
+        const auto csrf = ensure_cookie(req, res, csrf_cookie, public_demo);
         auto db = connect();
-        const auto id = issue_quote(*db, web_studio, owner, web_session_id, 3);
+        const auto quote = public_demo ? issue_demo_quote : issue_quote;
+        const auto id = quote(*db, web_studio, owner, web_session_id, 3);
         if (!id)
             return message(res, 404, "Сеанс недоступен.");
         const auto card = order_card(*db, web_studio, owner, id, shop);
@@ -227,10 +267,11 @@ void configure_web(httplib::Server& server, std::string shop,
         const bool show_notice =
             (card.status == Status::quoted && (flag == "full" || flag == "price")) ||
             (card.status == Status::pending && flag == "checked");
-        res.set_content(card_html(card, id, csrf, show_notice ? notice_for(flag) : ""),
+        res.set_content(card_html(card, id, csrf, show_notice ? notice_for(flag) : "", public_demo),
                         "text/html; charset=utf-8");
     });
-    const auto submit = [shop, create, get](const httplib::Request& req, httplib::Response& res) {
+    const auto submit = [shop, create, get, owner_cookie, csrf_cookie](const httplib::Request& req,
+                                                                       httplib::Response& res) {
         const auto owner = cookie(req, owner_cookie);
         const auto csrf = cookie(req, csrf_cookie);
         if (owner.empty() || csrf.empty() || req.get_param_value_count("csrf") != 1 ||

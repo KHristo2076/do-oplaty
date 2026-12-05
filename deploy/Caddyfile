@@ -1,0 +1,20 @@
+{$DEMO_HOST} {
+	header X-Robots-Tag "noindex, nofollow"
+	header Referrer-Policy "same-origin"
+	@invitation path /demo/{$DEMO_INVITE}
+	handle @invitation {
+		header Cache-Control no-store
+		header Set-Cookie "__Host-do_oplaty_demo={$DEMO_COOKIE}; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=172800"
+		redir * / 303
+	}
+	@jury header_regexp Cookie "(^|;[ ]*)__Host-do_oplaty_demo={$DEMO_COOKIE}(;|$)"
+	handle @jury {
+		reverse_proxy 127.0.0.1:18091
+	}
+	handle /robots.txt {
+		respond "User-agent: *\nDisallow: /"
+	}
+	handle {
+		respond "Демо доступно по ссылке для жюри." 403
+	}
+}

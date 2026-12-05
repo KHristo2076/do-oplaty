@@ -1,0 +1,9 @@
+**
+!Makefile
+!src/
+src/**
+!src/*.cpp
+!src/*.hpp
+!web/
+web/**
+!web/card.css
