@@ -1,0 +1,8 @@
+/build/
+/out/
+/.cache/
+.DS_Store
+.env
+.env.*
+*.profraw
+*.profdata
