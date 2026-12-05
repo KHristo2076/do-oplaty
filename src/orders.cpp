@@ -1,8 +1,10 @@
 #include "orders.hpp"
 
+#include <algorithm>
 #include <initializer_list>
 #include <memory>
 #include <stdexcept>
+#include <string_view>
 #include <vector>
 
 namespace booking {
@@ -49,64 +51,234 @@ class Transaction {
     bool active_ = true;
 };
 
-Confirmation existing_attempt(PGresult& row) {
-    const std::string state = PQgetvalue(&row, 0, 0);
-    if (state == "pending")
-        return {Status::pending, PQgetvalue(&row, 0, 1)};
-    if (state == "creating")
-        return {Status::creating, {}};
-    return {Status::reconciling, {}};
+const char* field(PGresult& row, int column) { return PQgetvalue(&row, 0, column); }
+
+struct Snapshot {
+    Confirmation card{Status::not_found};
+    std::string price, saved_url;
+    bool shop_matches = false, amount_matches = false;
+};
+
+Status state(const std::string& text) {
+    if (text == "quoted")
+        return Status::quoted;
+    if (text == "creating")
+        return Status::creating;
+    if (text == "pending")
+        return Status::pending;
+    if (text == "succeeded")
+        return Status::succeeded;
+    if (text == "canceled")
+        return Status::canceled;
+    return Status::reconciling;
+}
+
+struct Order {
+    const std::string &studio, &owner, &shop;
+    std::string id;
+};
+
+void lock_order(PGconn& db, const Order& key) {
+    query(db, "SELECT id FROM orders WHERE studio=$1 AND owner_id=$2 AND id=$3 FOR UPDATE",
+          {key.studio, key.owner, key.id});
+}
+
+Snapshot read(PGconn& db, const Order& key) {
+    const auto row = query(db, R"SQL(
+        SELECT o.session_id, o.party_size, o.unit_kopecks, o.party_size * o.unit_kopecks,
+               COALESCE(a.state, 'quoted'), a.payment_id, a.confirmation_url,
+               COALESCE(r.seats, 0), COALESCE(b.seats, 0), a.shop_id = $4,
+               a.amount_kopecks = o.party_size * o.unit_kopecks AND a.currency = 'RUB'
+        FROM orders o LEFT JOIN payment_attempts a ON a.order_id = o.id
+        LEFT JOIN reservations r ON r.order_id = o.id LEFT JOIN bookings b ON b.order_id = o.id
+        WHERE o.studio=$1 AND o.owner_id=$2 AND o.id=$3
+    )SQL",
+                           {key.studio, key.owner, key.id, key.shop});
+    Snapshot result;
+    if (!PQntuples(row.get()))
+        return result;
+    auto& card = result.card;
+    card.session_id = std::stoll(field(*row, 0));
+    card.party_size = std::stoi(field(*row, 1));
+    result.price = field(*row, 2);
+    card.total_kopecks = std::stoll(field(*row, 3));
+    card.status = state(field(*row, 4));
+    card.reserved_seats = std::stoi(field(*row, 7));
+    card.booked_seats = std::stoi(field(*row, 8));
+    if (card.status == Status::quoted)
+        return result;
+    result.shop_matches = std::string_view(field(*row, 9)) == "t";
+    result.amount_matches = std::string_view(field(*row, 10)) == "t";
+    if (!result.shop_matches) {
+        card.status = Status::reconciling;
+        return result;
+    }
+    card.payment_id = field(*row, 5);
+    result.saved_url = field(*row, 6);
+    if (card.status == Status::pending && result.amount_matches)
+        card.confirmation_url = result.saved_url;
+    if (!result.amount_matches && card.status == Status::pending)
+        card.status = Status::reconciling;
+    return result;
+}
+
+bool safe_link(std::string_view link) {
+    const bool allowed = (link.starts_with("https://") && link.size() > 8) ||
+                         (link.starts_with('/') && !link.starts_with("//"));
+    return allowed && link.find('\\') == link.npos &&
+           std::none_of(link.begin(), link.end(),
+                        [](unsigned char c) { return c <= 32 || c == 127; });
+}
+
+// Both final transitions consume the reservation. A cancellation restores availability;
+// a successful payment moves the same seats into a booking without another decrement.
+void finish_reservation(PGconn& db, const Order& key, const Confirmation& card, bool booked) {
+    const auto freed =
+        query(db, "DELETE FROM reservations WHERE order_id=$1 RETURNING seats", {key.id});
+    if (PQntuples(freed.get()) != 1)
+        throw std::runtime_error("Missing order reservation");
+    const std::string seats = field(*freed, 0);
+    if (booked)
+        query(db, "INSERT INTO bookings(order_id, seats) VALUES($1,$2)", {key.id, seats});
+    else
+        query(db, "UPDATE sessions SET available=available+$2 WHERE id=$1",
+              {std::to_string(card.session_id), seats});
+}
+
+// Re-reads the locked order after an external call. A stale reply cannot rewrite a terminal
+// state. Newly returned identifiers are serialized by shop before binding one to an order.
+Confirmation apply(PGconn& db, const Order& key, const Payment& payment, bool creation) {
+    Transaction transaction(db);
+    lock_order(db, key);
+    auto current = read(db, key);
+    const auto& card = current.card;
+    if (!current.shop_matches ||
+        (creation ? card.status != Status::creating
+                  : (card.status != Status::pending && card.status != Status::reconciling)))
+        return card;
+    std::string id = card.payment_id;
+    if (creation && payment.shop_id == key.shop && !payment.id.empty() &&
+        payment.id.find('\0') == std::string::npos) {
+        query(db, "SELECT pg_advisory_xact_lock(hashtext($1),hashtext($2))",
+              {key.shop, payment.id});
+        const auto used =
+            query(db, "SELECT order_id FROM payment_attempts WHERE shop_id=$1 AND payment_id=$2",
+                  {key.shop, payment.id});
+        if (!PQntuples(used.get()))
+            id = payment.id;
+    }
+    std::string next = "reconciling";
+    std::string url = current.saved_url;
+    if (current.amount_matches && !id.empty() && payment.id == id && payment.shop_id == key.shop &&
+        payment.amount_kopecks == card.total_kopecks && payment.currency == "RUB") {
+        if (payment.status == "pending") {
+            if (!payment.confirmation_url.empty())
+                url = safe_link(payment.confirmation_url) ? payment.confirmation_url : "";
+            if (!url.empty())
+                next = "pending";
+        } else if (!creation && (payment.status == "succeeded" || payment.status == "canceled")) {
+            next = payment.status;
+            finish_reservation(db, key, card, next == "succeeded");
+            url.clear();
+        }
+    }
+    query(db,
+          "UPDATE payment_attempts SET state=$2, payment_id=NULLIF($3,''), "
+          "confirmation_url=NULLIF($4,'') WHERE order_id=$1",
+          {key.id, next, id, url});
+    const auto result = read(db, key).card;
+    transaction.commit();
+    return result;
 }
 } // namespace
 
-Confirmation confirm(PGconn& db, const std::string& studio, const std::string& owner,
-                     long long order_id, const CreatePayment& create) {
-    const auto id = std::to_string(order_id);
+long long issue_quote(PGconn& db, const std::string& studio, const std::string& owner,
+                      long long session_id, int party_size) {
+    if (studio.empty() || owner.empty() || party_size <= 0 || party_size > 1000)
+        return 0;
     Transaction transaction(db);
-    const auto order =
+    query(db, "SELECT pg_advisory_xact_lock(hashtext($1),hashtext($2))", {studio, owner});
+    const auto prior = query(db,
+                             "SELECT o.id,o.session_id,o.party_size FROM demo_quotes d "
+                             "JOIN orders o ON d.order_id=o.id WHERE d.studio=$1 AND d.owner_id=$2",
+                             {studio, owner});
+    if (PQntuples(prior.get())) {
+        return std::stoll(field(*prior, 1)) == session_id &&
+                       std::stoi(field(*prior, 2)) == party_size
+                   ? std::stoll(field(*prior, 0))
+                   : 0;
+    }
+    const auto quote =
         query(db,
-              "SELECT session_id, party_size, unit_kopecks, party_size * unit_kopecks FROM orders "
-              "WHERE id = $1 AND studio = $2 AND owner_id = $3 FOR UPDATE",
-              {id, studio, owner});
-    if (!PQntuples(order.get()))
-        return {Status::not_found, {}};
+              "INSERT INTO orders(studio,owner_id,session_id,party_size,unit_kopecks) "
+              "SELECT studio,$2,id,$4,price_kopecks FROM sessions WHERE studio=$1 AND id=$3 "
+              "RETURNING id",
+              {studio, owner, std::to_string(session_id), std::to_string(party_size)});
+    if (!PQntuples(quote.get()))
+        return 0;
+    const std::string id = field(*quote, 0);
+    query(db, "INSERT INTO demo_quotes(studio,owner_id,order_id) VALUES($1,$2,$3)",
+          {studio, owner, id});
+    transaction.commit();
+    return std::stoll(id);
+}
 
-    const auto attempt =
-        query(db, "SELECT state, payment_id FROM payment_attempts WHERE order_id = $1", {id});
-    if (PQntuples(attempt.get()))
-        return existing_attempt(*attempt);
+Confirmation order_card(PGconn& db, const std::string& studio, const std::string& owner,
+                        long long order_id, const std::string& shop) {
+    return read(db, {studio, owner, shop, std::to_string(order_id)}).card;
+}
 
-    const std::string session = PQgetvalue(order.get(), 0, 0);
-    const std::string seats = PQgetvalue(order.get(), 0, 1);
-    const std::string price = PQgetvalue(order.get(), 0, 2);
-    const long long total = std::stoll(PQgetvalue(order.get(), 0, 3));
+Confirmation confirm(PGconn& db, const std::string& studio, const std::string& owner,
+                     long long order_id, const std::string& shop, const CreatePayment& create) {
+    if (shop.empty())
+        throw std::invalid_argument("Missing payment shop");
+    Order key{studio, owner, shop, std::to_string(order_id)};
+    Transaction transaction(db);
+    lock_order(db, key);
+    auto order = read(db, key);
+    if (order.card.status != Status::quoted)
+        return order.card;
+    const std::string session = std::to_string(order.card.session_id);
+    const std::string seats = std::to_string(order.card.party_size);
     const auto slot =
-        query(db, "SELECT price_kopecks FROM sessions WHERE id = $1 FOR UPDATE", {session});
-    if (price != PQgetvalue(slot.get(), 0, 0))
-        return {Status::price_changed, {}};
+        query(db, "SELECT price_kopecks FROM sessions WHERE id=$1 FOR UPDATE", {session});
+    if (!PQntuples(slot.get()) || order.price != field(*slot, 0))
+        return {Status::price_changed};
     const auto reserved = query(db,
-                                "UPDATE sessions SET available = available - $2 "
-                                "WHERE id = $1 AND available >= $2 RETURNING id",
+                                "UPDATE sessions SET available=available-$2 WHERE id=$1 "
+                                "AND available >= $2 RETURNING id",
                                 {session, seats});
     if (!PQntuples(reserved.get()))
-        return {Status::no_seats, {}};
-
-    query(db, "INSERT INTO reservations (order_id, seats) VALUES ($1, $2)", {id, seats});
-    query(db, "INSERT INTO payment_attempts (order_id, state) VALUES ($1, 'creating')", {id});
+        return {Status::no_seats};
+    query(db, "INSERT INTO reservations(order_id,seats) VALUES($1,$2)", {key.id, seats});
+    query(db,
+          "INSERT INTO payment_attempts(order_id,state,shop_id,amount_kopecks) "
+          "VALUES($1,'creating',$2,$3)",
+          {key.id, shop, std::to_string(order.card.total_kopecks)});
     transaction.commit();
-
-    std::string payment_id;
+    Payment payment;
     try {
-        payment_id = create(total);
+        payment = create(order.card.total_kopecks);
     } catch (...) {
-        // The provider may already have accepted the request.
+        // The provider may have accepted the request before the connection failed.
     }
-    if (payment_id.empty()) {
-        query(db, "UPDATE payment_attempts SET state = 'reconciling' WHERE order_id = $1", {id});
-        return {Status::reconciling, {}};
+    return apply(db, key, payment, true);
+}
+
+Confirmation check_payment(PGconn& db, const std::string& studio, const std::string& owner,
+                           long long order_id, const std::string& shop, const GetPayment& get) {
+    Order key{studio, owner, shop, std::to_string(order_id)};
+    const auto current = read(db, key);
+    const auto& card = current.card;
+    if ((card.status != Status::pending && card.status != Status::reconciling) ||
+        !current.shop_matches || card.payment_id.empty())
+        return card;
+    Payment payment;
+    try {
+        payment = get(card.payment_id);
+    } catch (...) {
+        // Keep the reservation until the shop can verify the payment.
     }
-    query(db, "UPDATE payment_attempts SET state = 'pending', payment_id = $2 WHERE order_id = $1",
-          {id, payment_id});
-    return {Status::pending, payment_id};
+    return apply(db, key, payment, false);
 }
 } // namespace booking

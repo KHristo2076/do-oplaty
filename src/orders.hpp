@@ -6,19 +6,50 @@
 
 namespace booking {
 
-enum class Status { creating, pending, reconciling, no_seats, price_changed, not_found };
+enum class Status {
+    quoted,
+    creating,
+    pending,
+    succeeded,
+    canceled,
+    reconciling,
+    no_seats,
+    price_changed,
+    not_found
+};
+
+struct Payment {
+    std::string id, confirmation_url, status;
+    long long amount_kopecks = 0;
+    std::string currency, shop_id;
+};
 
 struct Confirmation {
     Status status;
-    std::string payment_id;
+    std::string payment_id{}, confirmation_url{};
+    long long session_id = 0;
+    int party_size = 0;
+    long long total_kopecks = 0;
+    int reserved_seats = 0, booked_seats = 0;
 };
 
-using CreatePayment = std::function<std::string(long long total_kopecks)>;
+using CreatePayment = std::function<Payment(long long total_kopecks)>;
+using GetPayment = std::function<Payment(const std::string& payment_id)>;
 
-// Atomically reserves the quoted seats and records one attempt before invoking create.
-// Retries return that attempt. An ambiguous provider result requires reconciliation.
-// The caller supplies an idle connection and the authenticated studio and owner.
+// Reuses this customer's immutable selection. A changed selection or unknown session returns 0.
+long long issue_quote(PGconn& db, const std::string& studio, const std::string& owner,
+                      long long session_id, int party_size);
+
+Confirmation order_card(PGconn& db, const std::string& studio, const std::string& owner,
+                        long long order_id, const std::string& shop);
+
+// Commits the reservation and shop-bound attempt before contacting the provider.
+// The caller supplies an idle connection and authenticated studio, customer and shop.
 Confirmation confirm(PGconn& db, const std::string& studio, const std::string& owner,
-                     long long order_id, const CreatePayment& create);
+                     long long order_id, const std::string& shop, const CreatePayment& create);
 
+// Checks the saved payment outside the transaction, then locks and re-reads the order
+// before applying the result. A terminal order never changes state.
+Confirmation check_payment(PGconn& db, const std::string& studio, const std::string& owner,
+                           long long order_id, const std::string& shop, const GetPayment& get);
 } // namespace booking

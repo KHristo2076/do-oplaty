@@ -10,9 +10,12 @@
 #include <string_view>
 #include <thread>
 
+void test_web();
+void test_yookassa();
+
 namespace {
 using namespace std::chrono_literals;
-using booking::confirm;
+using booking::Payment;
 using booking::Status;
 using Connection = std::unique_ptr<PGconn, decltype(&PQfinish)>;
 using Result = std::unique_ptr<PGresult, decltype(&PQclear)>;
@@ -44,6 +47,16 @@ void expect_row(PGconn& db, const char* predicate, const char* description) {
     expect(PQntuples(result.get()) == 1 && PQnfields(result.get()) == 1 &&
                std::string_view(PQgetvalue(result.get(), 0, 0)) == "t",
            description);
+}
+
+Payment pending(long long amount, const std::string& id) {
+    return {id, "/pay/" + id, "pending", amount, "RUB", "shop-a"};
+}
+
+booking::Confirmation confirm(PGconn& db, const std::string& studio, const std::string& owner,
+                              long long id, const std::function<std::string(long long)>& create) {
+    return booking::confirm(db, studio, owner, id, "shop-a",
+                            [&](long long total) { return pending(total, create(total)); });
 }
 
 void seed(PGconn& db) {
@@ -241,6 +254,172 @@ void test_unknown_outcome(PGconn& db) {
     )SQL",
                "reconciliation must retain the original attempt and reservation");
 }
+void test_payment_lifecycle(PGconn& db) {
+    using booking::check_payment;
+    using booking::issue_quote;
+    using booking::order_card;
+    execute(db, "INSERT INTO sessions VALUES (6,'pottery',12,200000)");
+    const auto order = issue_quote(db, "pottery", "buyer", 6, 3);
+    expect(order > 0 && order == issue_quote(db, "pottery", "buyer", 6, 3) &&
+               issue_quote(db, "pottery", "buyer", 6, 1) == 0 &&
+               issue_quote(db, "elsewhere", "buyer", 6, 3) == 0,
+           "quote scope and selection");
+    auto card = order_card(db, "pottery", "buyer", order, "shop-a");
+    expect(card.status == Status::quoted && card.total_kopecks == 600000 && card.party_size == 3 &&
+               card.session_id == 6 && card.reserved_seats == 0,
+           "catalog quote");
+    const auto create = [](long long sum) { return pending(sum, "payment-six"); };
+    const auto saved = booking::confirm(db, "pottery", "buyer", order, "shop-a", create);
+    card = order_card(db, "pottery", "buyer", order, "shop-a");
+    expect(saved.confirmation_url == "/pay/payment-six" &&
+               card.confirmation_url == saved.confirmation_url && card.reserved_seats == 3,
+           "customer can reopen the confirmed payment link");
+
+    int calls = 0;
+    auto response = pending(600000, "payment-six");
+    const auto get = [&](const std::string& id) {
+        ++calls;
+        expect(id == "payment-six", "lookup must use the persisted payment id");
+        return response;
+    };
+    const auto check = [&] { return check_payment(db, "pottery", "buyer", order, "shop-a", get); };
+    check_payment(db, "pottery", "other", order, "shop-a", get);
+    check_payment(db, "other", "buyer", order, "shop-a", get);
+    card = check_payment(db, "pottery", "buyer", order, "different-shop", get);
+    expect(calls == 0 && card.status == Status::reconciling && card.payment_id.empty() &&
+               card.confirmation_url.empty(),
+           "provider access requires the original shop and owner");
+    response.confirmation_url.clear();
+    card = check();
+    expect(card.status == Status::pending && card.confirmation_url == saved.confirmation_url,
+           "a pending lookup without a URL must preserve the confirmed payment link");
+
+    const auto original = response;
+    for (int variation = 0; variation < 4; ++variation) {
+        response = original;
+        response.status = "succeeded";
+        switch (variation) {
+        case 0:
+            ++response.amount_kopecks;
+            break;
+        case 1:
+            response.currency = "EUR";
+            break;
+        case 2:
+            response.id = "other-payment";
+            break;
+        case 3:
+            response.shop_id = "another-shop";
+            break;
+        }
+        card = check();
+        expect(card.status == Status::reconciling && card.reserved_seats == 3 &&
+                   card.booked_seats == 0 && card.confirmation_url.empty(),
+               "invalid payment cannot book");
+    }
+    card =
+        check_payment(db, "pottery", "buyer", order, "shop-a",
+                      [](const std::string&) -> Payment { throw std::runtime_error("offline"); });
+    expect(card.status == Status::reconciling && card.reserved_seats == 3,
+           "failed lookup holds seats");
+
+    std::promise<void> entered, resume;
+    auto ready = entered.get_future();
+    auto permit = resume.get_future();
+    auto secondary = connect();
+    auto late = std::async(std::launch::async, [&] {
+        return check_payment(
+            *secondary, "pottery", "buyer", order, "shop-a", [&](const std::string&) {
+                entered.set_value();
+                expect(permit.wait_for(4s) == std::future_status::ready, "late result timed out");
+                return original;
+            });
+    });
+    expect(ready.wait_for(3s) == std::future_status::ready, "late lookup must reach provider");
+    response = original;
+    response.status = "succeeded";
+    card = check();
+    resume.set_value();
+    expect(card.status == Status::succeeded && card.reserved_seats == 0 && card.booked_seats == 3 &&
+               card.confirmation_url.empty() && late.get().status == Status::succeeded,
+           "success atomically converts the reservation and ignores a late pending reply");
+    int final_count = calls;
+    response.status = "canceled";
+    expect(check().status == Status::succeeded && calls == final_count,
+           "final booking remains final");
+    expect_row(db, "SELECT available = 9 FROM sessions WHERE id=6", "booking seats counted once");
+
+    auto canceled = issue_quote(db, "pottery", "second-buyer", 6, 2);
+    const auto second_payment = [](long long sum) { return pending(sum, "second-six"); };
+    booking::confirm(db, "pottery", "second-buyer", canceled, "shop-a", second_payment);
+    int cancels = 0;
+    const auto cancel = [&](const std::string& id) {
+        ++cancels;
+        auto p = pending(400000, id);
+        p.status = "canceled";
+        return p;
+    };
+    for (int i = 0; i != 2; ++i) {
+        card = check_payment(db, "pottery", "second-buyer", canceled, "shop-a", cancel);
+        expect(card.status == Status::canceled && card.booked_seats == 0 &&
+                   card.reserved_seats == 0,
+               "canceled order releases reservation");
+    }
+    int repeat_creates = 0;
+    booking::confirm(db, "pottery", "second-buyer", canceled, "shop-a", [&](long long sum) {
+        ++repeat_creates;
+        return second_payment(sum);
+    });
+    expect(cancels == 1 && repeat_creates == 0, "canceled order remains terminal");
+    expect_row(db, "SELECT available = 9 FROM sessions WHERE id=6", "canceled seats returned once");
+}
+
+void test_invalid_creation(PGconn& db) {
+    int calls = 0;
+    for (const auto& bad_url : {"javascript:void(0)", "//invalid.example", ""}) {
+        const std::string owner = std::string("buyer:") + bad_url;
+        const auto id = booking::issue_quote(db, "pottery", owner, 6, 1);
+        const auto create = [&](long long sum) {
+            ++calls;
+            auto p = pending(sum, owner);
+            p.confirmation_url = bad_url;
+            return p;
+        };
+        const auto card = booking::confirm(db, "pottery", owner, id, "shop-a", create);
+        expect(card.status == Status::reconciling && card.confirmation_url.empty(),
+               "unsafe or absent link cannot be published");
+        booking::confirm(db, "pottery", owner, id, "shop-a", create);
+    }
+    expect(calls == 3, "bad create response must not issue a second payment");
+    for (const std::string terminal : {"succeeded", "canceled"}) {
+        const std::string owner = "early-" + terminal;
+        const auto early = booking::issue_quote(db, "pottery", owner, 6, 1);
+        const auto immediate = [&](long long sum) {
+            auto p = pending(sum, owner);
+            p.status = terminal;
+            p.confirmation_url.clear();
+            return p;
+        };
+        auto observed = booking::confirm(db, "pottery", owner, early, "shop-a", immediate);
+        expect(observed.status == Status::reconciling && observed.payment_id == owner &&
+                   observed.reserved_seats == 1 && observed.booked_seats == 0,
+               "a terminal creation response must be verified by id");
+        observed = booking::check_payment(db, "pottery", owner, early, "shop-a",
+                                          [&](const std::string& id) {
+                                              expect(id == owner, "early response id");
+                                              return immediate(200000);
+                                          });
+        const bool success = terminal == "succeeded";
+        expect(observed.status == (success ? Status::succeeded : Status::canceled) &&
+                   observed.booked_seats == (success ? 1 : 0) && observed.reserved_seats == 0,
+               "verified early result");
+    }
+    const auto reused = booking::issue_quote(db, "pottery", "parallel-shop-payment", 6, 1);
+    const auto card = booking::confirm(db, "pottery", "parallel-shop-payment", reused, "shop-a",
+                                       [](long long sum) { return pending(sum, "payment-six"); });
+    expect(card.status == Status::reconciling && card.payment_id.empty(),
+           "another order cannot bind an existing shop payment");
+}
 } // namespace
 
 int main() {
@@ -252,6 +431,10 @@ int main() {
         test_competing_orders(*db);
         test_precommit_retries(*db);
         test_unknown_outcome(*db);
+        test_payment_lifecycle(*db);
+        test_invalid_creation(*db);
+        test_web();
+        test_yookassa();
         std::cout << "Order confirmation integration tests passed\n";
         return 0;
     } catch (const std::exception& error) {

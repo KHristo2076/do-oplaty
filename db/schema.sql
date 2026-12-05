@@ -1,3 +1,5 @@
+BEGIN;
+
 CREATE TABLE sessions (
     id bigint PRIMARY KEY,
     studio text NOT NULL,
@@ -28,3 +30,7 @@ CREATE TABLE payment_attempts (
     CHECK ((state = 'pending') = (payment_id IS NOT NULL)),
     CHECK (payment_id <> '')
 );
+
+COMMIT;
+
+\ir migrations/002_payments.sql

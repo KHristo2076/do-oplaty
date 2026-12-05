@@ -14,10 +14,13 @@ APP_MAIN := $(filter src/main.cpp,$(PRODUCT_CPP))
 CORE_CPP := $(filter-out src/main.cpp,$(PRODUCT_CPP))
 QUALITY_CXX = $(CXX) $(CPPFLAGS) $(CXXFLAGS) $(QUALITY_FLAGS) -Isrc -Iinclude $(PG_INCLUDES)
 QUALITY_MAKEFILE := $(CURDIR)/Makefile
+DEPS_PREFIX ?= $(if $(wildcard /opt/homebrew/include),/opt/homebrew,/usr/local)
+WEB_INCLUDES = -isystem "$(DEPS_PREFIX)/include" -I"$$("$(PG_CONFIG)" --includedir)"
+WEB_LIBS = -L"$(DEPS_PREFIX)/lib" -L"$$("$(PG_CONFIG)" --libdir)" -lpq -lcurl -ljson-c
 
 .PHONY: check check-toolchain _check-cpp
-check: PG_INCLUDES = -I"$$("$(PG_CONFIG)" --includedir)"
-check: PG_LIBS = -L"$$("$(PG_CONFIG)" --libdir)" -lpq
+check: PG_INCLUDES = $(WEB_INCLUDES)
+check: PG_LIBS = $(WEB_LIBS)
 check: SETUP_RUNNER = $(WITH_TEST_POSTGRES);
 check: RUN_TEST = with_test_postgres db/schema.sql
 _check-cpp: RUN_TEST = env -i PATH="$$PATH"
@@ -51,3 +54,16 @@ check-toolchain:
 	$(MAKE) --no-print-directory -C "$$work" -f "$(QUALITY_MAKEFILE)" _check-cpp
 
 -include tools/postgres.mk
+
+.PHONY: build run
+build: build/do-oplaty
+
+build/do-oplaty: $(PRODUCT_CPP) $(wildcard src/*.hpp) Makefile
+	@mkdir -p build
+	$(CXX) -std=c++20 -O2 -Wall -Wextra -Wpedantic -Werror -pthread $(CPPFLAGS) $(CXXFLAGS) \
+		-Isrc -Iinclude $(WEB_INCLUDES) $(PRODUCT_CPP) $(LDFLAGS) $(WEB_LIBS) $(LDLIBS) -o "$@"
+
+run: build
+	./build/do-oplaty
+
+-include tools/demo.mk
