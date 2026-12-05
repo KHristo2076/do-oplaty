@@ -1,5 +1,7 @@
 #pragma once
 
+#include "search.hpp"
+
 #include <functional>
 #include <libpq-fe.h>
 #include <string>
@@ -57,6 +59,12 @@ bool release_completed_quote(PGconn& db, const std::string& studio, const std::s
 long long issue_available_quote(PGconn& db, const std::string& studio, const std::string& owner,
                                 long long session_id, int party_size, bool demo,
                                 long long replace_current = 0);
+
+// Applies every interpreted condition in the catalog query, including the server-calculated
+// group price and child age limits. No quote, reservation or payment is created on a mismatch.
+long long issue_matching_quote(PGconn& db, const std::string& studio, const std::string& owner,
+                               long long session_id, const Selection& selection, bool demo,
+                               long long replace_current = 0);
 
 // Commits one search allowance before an external request. All studios share 100 daily
 // slots. A visitor may use twelve per studio per UTC day. A database error stops the request.

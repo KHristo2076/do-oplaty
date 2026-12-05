@@ -23,10 +23,16 @@ template <class F> void expect_failure(F operation) {
 
 std::string decision(std::string_view action = "search", std::string_view activity = "ceramics",
                      std::string_view size = "3", std::string_view date = "null",
-                     std::string_view time = "null", std::string_view unsupported = "false") {
+                     std::string_view time = "null", std::string_view unsupported = "false",
+                     std::string_view mentioned = "false", std::string_view age = "null",
+                     std::string_view budget = "null", std::string_view not_before = "null",
+                     std::string_view weekday = "null") {
     return "{\"action\":\"" + std::string(action) + "\",\"activity\":\"" + std::string(activity) +
            "\",\"party_size\":" + std::string(size) + ",\"date\":" + std::string(date) +
-           ",\"time\":" + std::string(time) +
+           ",\"time\":" + std::string(time) + ",\"not_before\":" + std::string(not_before) +
+           ",\"weekday\":" + std::string(weekday) +
+           ",\"child_mentioned\":" + std::string(mentioned) + ",\"child_age\":" + std::string(age) +
+           ",\"budget_kopecks\":" + std::string(budget) +
            ",\"unsupported_conditions\":" + std::string(unsupported) + "}";
 }
 
@@ -72,29 +78,40 @@ void test_search_gateway() {
     auto* format = json_object_object_get(json_object_object_get(sent.get(), "text"), "format");
     expect(json_object_get_boolean(json_object_object_get(format, "strict")));
     auto* schema = json_object_object_get(format, "schema");
-    expect(json_object_array_length(json_object_object_get(schema, "required")) == 6 &&
+    expect(json_object_array_length(json_object_object_get(schema, "required")) == 11 &&
            !json_object_get_boolean(json_object_object_get(schema, "additionalProperties")));
     expect(!json_object_object_get(sent.get(), "previous_response_id"));
     const auto choose = [&](const std::string& output) {
         response = envelope(output);
         return lookup(phrase);
     };
+    const auto missing_age =
+        choose(decision("clarify", "unspecified", "3", "null", "null", "false", "true"));
+    expect(missing_age.action == Action::clarify &&
+           missing_age.clarification == booking::Selection::Clarification::age &&
+           missing_age.party_size == 3);
+    const auto answered = choose(decision("search", "unspecified", "3", "null", "null", "false",
+                                          "true", "8", "600000", R"("16:00")", "6"));
+    expect(answered.action == Action::search && answered.child_age == 8 &&
+           answered.budget_kopecks == 600000 && answered.not_before == "16:00" &&
+           answered.weekday == 6);
+    expect(
+        choose(decision("search", "ceramics", "3", "null", "null", "false", "true", "8", "500000"))
+            .action == Action::search);
     expect(choose(decision("search", "ceramics", "8", "\"2026-12-05\"", "\"17:00\"")).party_size ==
            8);
-    expect(choose(decision("search", "ceramics", "1", "\"2026-12-06\"")).action ==
-           Action::no_session);
+    expect(choose(decision("search", "ceramics", "1", "\"2026-12-06\"")).action == Action::search);
     expect(choose(decision("search", "ceramics", "1", "null", "\"18:00\"")).action ==
-           Action::no_session);
+           Action::search);
     response = envelope(decision("search", "ceramics", "3", R"("12-05")", R"("17:00")"));
     const auto december = lookup("Хотим втроём полепить из глины 5 декабря в 17:00");
     expect(december.action == Action::search && december.party_size == 3);
     response = envelope(decision("search", "ceramics", "3", R"("12-23")", R"("17:00")"));
-    expect(lookup("Хотим втроём полепить из глины 23 декабря в 17:00").action ==
-           Action::no_session);
+    expect(lookup("Хотим втроём полепить из глины 23 декабря в 17:00").action == Action::search);
     expect(choose(decision("search", "ceramics", "3", R"("12-05")", R"("16:00")")).action ==
-           Action::no_session);
+           Action::search);
     expect(choose(decision("search", "ceramics", "3", R"("2027-12-05")", R"("17:00")")).action ==
-           Action::no_session);
+           Action::search);
     expect(choose(decision("search", "ceramics", "3", R"("12-05")", R"("17:00")", "true")).action ==
            Action::clarify);
     expect_failure(
@@ -113,10 +130,10 @@ void test_search_gateway() {
     expect(choose(decision("unavailable", "ceramics", "10")).party_size == 10);
     expect(choose(decision("search", "ceramics", "1000")).party_size == 1000);
     expect(choose(decision("search", "ceramics", "10", "null", "\"13:00\"")).action ==
-           Action::no_session);
+           Action::search);
     expect(choose(decision("clarify")).action == Action::clarify);
     expect(choose(decision("search", "ceramics", "null")).action == Action::clarify);
-    expect(choose(decision("search", "unspecified")).action == Action::clarify);
+    expect(choose(decision("search", "unspecified")).action == Action::search);
     expect(choose(decision("search", "ceramics", "3", "null", "null", "true")).action ==
            Action::clarify);
     for (
@@ -144,7 +161,7 @@ void test_search_gateway() {
         expect_failure([&] { lookup(phrase); });
     }
     const auto before = calls;
-    for (const auto& invalid : {std::string(" \t"), std::string(481, 'a'), std::string("a\0b", 3),
+    for (const auto& invalid : {std::string(" \t"), std::string(1921, 'a'), std::string("a\0b", 3),
                                 std::string(1, static_cast<char>(0xff))})
         expect(lookup(invalid).action == Action::clarify);
     expect(calls == before);

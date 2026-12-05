@@ -1,5 +1,7 @@
 #include "web.hpp"
 
+#include "dialogue.hpp"
+
 #include <algorithm>
 #include <array>
 #include <charconv>
@@ -254,14 +256,23 @@ std::string search_html(const std::string& csrf, const std::string& flag,
                        "<section class='card search-card' aria-labelledby='title'><h1 "
                        "id='title'>Подобрать мастер-класс</h1>";
     const char* notice = "";
-    if (flag == "clarify")
+    if (flag == "age")
+        notice = "Сколько лет ребёнку?";
+    else if (flag == "party")
+        notice = "Сколько человек будет на занятии? Укажите состав группы.";
+    else if (flag == "clarify")
         notice =
             "Нужны уточнения. Укажите занятие, дату и число участников или выберите сеанс вручную.";
+    else if (flag == "budget")
+        notice = "В этот бюджет подходящего сеанса нет. Можно изменить бюджет, дату или время.";
+    else if (flag == "age-unavailable")
+        notice = "Для указанного возраста подходящего сеанса нет. Можно выбрать другое занятие.";
     else if (flag == "none")
         notice =
             "В каталоге нет такого занятия или сеанса. В демо доступна керамика на 1–3 человек.";
     else if (flag == "no-session")
-        notice = "Сеанса на указанную дату или время нет. В расписании демо — 5 декабря в 17:00 МСК.";
+        notice =
+            "Сеанса на указанную дату или время нет. В расписании демо — 5 декабря в 17:00 МСК.";
     else if (flag == "full")
         notice = "На этот сеанс недостаточно свободных мест для вашей группы.";
     else if (flag == "quota")
@@ -297,8 +308,9 @@ std::string search_html(const std::string& csrf, const std::string& flag,
         html += "<form method='post' action='/choose' class='search-form manual' novalidate>"
                 "<h2>Выбрать вручную</h2>";
     }
-    html += token + "<label for='session-date'>Дата</label>"
-                    "<input type='date' id='session-date' name='session_date' required value='" +
+    html += token +
+            "<label for='session-date'>Дата</label>"
+            "<input type='date' id='session-date' name='session_date' required value='" +
             escape_html(manual.date) + "'";
     if (manual.date_error)
         html += " aria-invalid='true' aria-describedby='session-date-error'>"
@@ -512,7 +524,7 @@ void configure_web(httplib::Server& server, std::string shop,
         res.set_redirect(repeat_booking ? "/welcome" : "/", 303);
     });
     if (interpret) {
-        auto choose = [shop, studio, studio_name, public_demo, owner_cookie, csrf_cookie,
+        auto choose = [shop, studio, studio_name, public_demo, owner_cookie, csrf_cookie, get,
                        limited_interpret, interpret = std::move(interpret)](
                           const httplib::Request& req, httplib::Response& res) {
             const auto owner = cookie(req, owner_cookie);
@@ -537,10 +549,22 @@ void configure_web(httplib::Server& server, std::string shop,
             };
             const bool search = req.path == "/search";
             const auto query = req.get_param_value("query");
+            const bool payment_check =
+                search && req.get_param_value_count("query") == 1 &&
+                (query == "Я оплатил" || query == "я оплатил" || query == "Я оплатил!" ||
+                 query == "я оплатил!" || query == "Я оплатила" || query == "я оплатила");
             bool call_interpreter = true;
+            std::string interpreted_query = query;
             {
                 auto db = connect();
                 const auto active = find_quote(*db, studio.id, owner);
+                if (payment_check && active) {
+                    const auto checked = check_payment(*db, studio.id, owner, active, shop, get);
+                    if (checked.status == Status::not_found)
+                        return message(res, 404, "Заказ не найден.");
+                    return res.set_redirect(
+                        checked.status == Status::pending ? "/?notice=checked" : "/", 303);
+                }
                 if (active != replace_current)
                     return res.set_redirect(active ? "/" : "/welcome", 303);
                 if (previous &&
@@ -549,12 +573,20 @@ void configure_web(httplib::Server& server, std::string shop,
                 if (search) {
                     if (req.get_param_value_count("query") != 1 || !valid_line(query, 480))
                         return report(422, "input");
+                    const auto context = load_dialogue(*db, studio.id, owner);
+                    if (!context.empty())
+                        interpreted_query = context + " " + query;
+                    if (interpreted_query.size() > 1920) {
+                        interpreted_query = query;
+                        clear_dialogue(*db, studio.id, owner);
+                    }
                     if (limited_interpret)
                         call_interpreter = allow_search(*db, studio.id, owner);
                 }
             }
             ManualChoice manual;
             int party = 0;
+            Selection selected{Selection::Action::search};
             if (!search) {
                 manual.date = req.get_param_value("session_date");
                 manual.party = req.get_param_value("party_size");
@@ -574,30 +606,65 @@ void configure_web(httplib::Server& server, std::string shop,
                     return report(422, "", {}, manual);
                 party = static_cast<int>(count);
             } else {
-                auto selection = call_interpreter ? try_search(interpret, query) : std::nullopt;
+                auto selection =
+                    call_interpreter ? try_search(interpret, interpreted_query) : std::nullopt;
                 if (!selection) {
-                    selection = interpret_local(query);
-                    if (selection->action != Selection::Action::search)
+                    selection = interpret_local(interpreted_query);
+                    if (selection->action != Selection::Action::search &&
+                        selection->clarification != Selection::Clarification::age &&
+                        selection->clarification != Selection::Clarification::party)
                         return report(call_interpreter ? 503 : 429,
                                       call_interpreter ? "manual" : "quota", query);
                 }
-                if (selection->action == Selection::Action::clarify)
-                    return report(422, "clarify", query);
+                if (selection->action == Selection::Action::clarify) {
+                    const bool age = selection->clarification == Selection::Clarification::age;
+                    const bool party_question =
+                        selection->clarification == Selection::Clarification::party;
+                    if (age || party_question) {
+                        auto db = connect();
+                        save_dialogue(*db, studio.id, owner, interpreted_query);
+                    }
+                    return report(422, age ? "age" : (party_question ? "party" : "clarify"), query);
+                }
+                const auto mismatch_reason = [](const Selection& value) {
+                    if (value.budget_kopecks)
+                        return "budget";
+                    if (value.child_age >= 0)
+                        return "age-unavailable";
+                    if (!value.date.empty() || !value.time.empty() || !value.not_before.empty() ||
+                        value.weekday || value.action == Selection::Action::no_session)
+                        return "no-session";
+                    return "full";
+                };
                 if (selection->action == Selection::Action::no_session)
-                    return report(422, "no-session", query);
+                    return report(422, mismatch_reason(*selection), query);
                 if (selection->action != Selection::Action::search)
                     return report(422, "none", query);
-                party = selection->party_size;
+                selected = *selection;
+                party = selected.party_size;
             }
             if (party < 1)
                 return report(422, "none", query);
             auto db = connect();
-            const auto id = issue_available_quote(*db, studio.id, owner, studio.session_id, party,
-                                                  public_demo, replace_current);
-            if (id)
+            const auto id = search ? issue_matching_quote(*db, studio.id, owner, studio.session_id,
+                                                          selected, public_demo, replace_current)
+                                   : issue_available_quote(*db, studio.id, owner, studio.session_id,
+                                                           party, public_demo, replace_current);
+            if (id) {
+                clear_dialogue(*db, studio.id, owner);
                 return res.set_redirect("/", 303);
-            if (search)
-                return report(422, "full", query);
+            }
+            if (search) {
+                const char* reason = "full";
+                if (selected.budget_kopecks)
+                    reason = "budget";
+                else if (selected.child_age >= 0)
+                    reason = "age-unavailable";
+                else if (!selected.date.empty() || !selected.time.empty() ||
+                         !selected.not_before.empty() || selected.weekday)
+                    reason = "no-session";
+                return report(422, reason, query);
+            }
             manual.party_error = "На эту дату недостаточно свободных мест для вашей группы.";
             report(422, "", {}, manual);
         };

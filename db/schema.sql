@@ -37,3 +37,4 @@ COMMIT;
 \ir migrations/003_demo_sessions.sql
 \ir migrations/004_search_limits.sql
 \ir migrations/005_search_visitor_limit.sql
+\ir migrations/006_intelligent_search.sql

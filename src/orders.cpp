@@ -198,7 +198,7 @@ void lock_visitor(PGconn& db, const std::string& studio, const std::string& owne
 // transaction. Reloads reuse the selected order; a demo replacement must name that order.
 long long issue(PGconn& db, const std::string& studio, const std::string& owner,
                 long long session_id, int party_size, bool isolated, bool available_only,
-                long long replace_current = 0) {
+                long long replace_current = 0, const Selection* constraints = nullptr) {
     constexpr int demo_capacity = 3;
     if (studio.empty() || owner.empty() || (!isolated && replace_current != 0))
         return 0;
@@ -222,24 +222,41 @@ long long issue(PGconn& db, const std::string& studio, const std::string& owner,
     }
     std::string session = std::to_string(session_id);
     if (isolated) {
-        const auto copy = query(
-            db,
-            "INSERT INTO sessions(id,studio,available,price_kopecks,demo_template_id) "
-            "SELECT nextval('demo_session_id_seq'), studio, $3, price_kopecks, id FROM sessions "
-            "WHERE studio=$1 AND id=$2 AND demo_template_id IS NULL RETURNING id",
-            {studio, session, std::to_string(demo_capacity)});
+        const auto copy =
+            query(db,
+                  "INSERT INTO sessions(id,studio,available,price_kopecks,demo_template_id,"
+                  "session_date,session_time,min_age,max_age) "
+                  "SELECT nextval('demo_session_id_seq'), studio, $3, price_kopecks, id,"
+                  "session_date,session_time,min_age,max_age FROM sessions "
+                  "WHERE studio=$1 AND id=$2 AND demo_template_id IS NULL RETURNING id",
+                  {studio, session, std::to_string(demo_capacity)});
         if (!PQntuples(copy.get()))
             return 0;
         session = field(*copy, 0);
     }
+    const auto budget = constraints ? constraints->budget_kopecks : 0;
+    const auto age = constraints ? constraints->child_age : -1;
+    const auto date = constraints ? constraints->date : "";
+    const auto time = constraints ? constraints->time : "";
+    const auto not_before = constraints ? constraints->not_before : "";
+    const auto weekday = constraints ? constraints->weekday : 0;
     const auto quote = query(
         db,
         "INSERT INTO orders(studio,owner_id,session_id,party_size,unit_kopecks) "
         "SELECT studio,$2,id,$4,price_kopecks FROM sessions WHERE studio=$1 AND id=$3 "
         "AND (demo_template_id IS NULL OR $5::boolean) AND (NOT $6::boolean OR available >= $4) "
+        "AND ($7::bigint=0 OR $4::bigint*price_kopecks<=$7) "
+        "AND ($8::int<0 OR $8::int BETWEEN min_age AND max_age) "
+        "AND CASE length($9) WHEN 0 THEN TRUE "
+        "WHEN 5 THEN to_char(session_date,'MM-DD')=$9 "
+        "WHEN 10 THEN session_date=to_date($9,'YYYY-MM-DD') ELSE FALSE END "
+        "AND (NULLIF($10,'')::time IS NULL OR session_time=NULLIF($10,'')::time) "
+        "AND (NULLIF($11,'')::time IS NULL OR session_time>=NULLIF($11,'')::time) "
+        "AND ($12::int=0 OR EXTRACT(ISODOW FROM session_date)=$12::int) "
         "FOR SHARE RETURNING id",
         {studio, owner, session, std::to_string(party_size), isolated ? "true" : "false",
-         available_only ? "true" : "false"});
+         available_only ? "true" : "false", std::to_string(budget), std::to_string(age), date, time,
+         not_before, std::to_string(weekday)});
     if (!PQntuples(quote.get()))
         return 0;
     const std::string id = field(*quote, 0);
@@ -294,6 +311,13 @@ long long issue_available_quote(PGconn& db, const std::string& studio, const std
                                 long long session_id, int party_size, bool demo,
                                 long long replace_current) {
     return issue(db, studio, owner, session_id, party_size, demo, true, replace_current);
+}
+
+long long issue_matching_quote(PGconn& db, const std::string& studio, const std::string& owner,
+                               long long session_id, const Selection& selection, bool demo,
+                               long long replace_current) {
+    return issue(db, studio, owner, session_id, selection.party_size, demo, true, replace_current,
+                 &selection);
 }
 
 bool allow_search(PGconn& db, const std::string& studio, const std::string& owner) {

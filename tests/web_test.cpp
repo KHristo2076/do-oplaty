@@ -83,7 +83,14 @@ void require_field_error(const std::string& page, const std::string& id) {
 std::string search_response(httplib::Client& client, const httplib::Headers& headers,
                             const httplib::Params& params, int status) {
     const auto result = client.Post("/search", headers, params);
-    require(result && result->status == status, "expected search response status");
+    if (!result || result->status != status) {
+        std::string query;
+        for (const auto& [key, value] : params)
+            if (key == "query")
+                query = value;
+        throw std::runtime_error("expected search status " + std::to_string(status) + ", got " +
+                                 std::to_string(result ? result->status : 0) + " for: " + query);
+    }
     if (status == 303)
         return result->get_header_value("Location");
     require(!result->has_header("Location") &&
@@ -311,7 +318,7 @@ void test_welcome(httplib::Client& client, const std::string& origin,
         client, headers,
         {{"csrf", visitor.csrf}, {"query", "Хочу на керамику"}, {"replace_current", visitor.id}},
         422);
-    require(error.find("Нужны уточнения") != std::string::npos &&
+    require(error.find("Сколько человек будет на занятии?") != std::string::npos &&
                 error.find("value='Хочу на керамику'") != std::string::npos &&
                 hidden(error, "replace_current") == visitor.id,
             "clarification retains editable text and the active invitation");
@@ -381,7 +388,7 @@ void test_search_routes() {
         origin,
         [&](const std::string& query) {
             ++queries;
-            if (query == "Сбой")
+            if (query.ends_with("Сбой"))
                 throw std::runtime_error("fixture");
             return booking::interpret_local(query);
         });
@@ -560,6 +567,66 @@ void test_search_routes() {
             cancel_start->get_header_value("Location") == "/?previous=" + next_id && creates == 2,
         "canceled booking also allows a fresh search");
     canceled = false;
+    auto dialog = open(client, true, true);
+    const std::string initial = "Хотим втроём с ребёнком в субботу после 16:00, до 6 000 ₽ на всех";
+    const auto age_question = search_response(client, dialog.headers(origin),
+                                              {{"csrf", dialog.csrf}, {"query", initial}}, 422);
+    require(age_question.find("Сколько лет ребёнку?") != std::string::npos &&
+                age_question.find("value='" + initial + "'") != std::string::npos && creates == 2,
+            "a child without an age triggers only the age clarification");
+    const auto found = search_response(client, dialog.headers(origin),
+                                       {{"csrf", dialog.csrf}, {"query", "Ему восемь"}}, 303);
+    const auto dialog_quote = client.Get("/", dialog.headers(origin));
+    require(found == "/" && dialog_quote &&
+                dialog_quote->body.find("6 000 ₽") != std::string::npos &&
+                dialog_quote->body.find("3 участника") != std::string::npos && creates == 2,
+            "the age answer searches with the saved group, schedule and budget");
+    dialog.id = hidden(dialog_quote->body, "order_id");
+    const auto first_confirm = client.Post("/confirm", dialog.headers(origin), dialog.form());
+    const auto repeated_confirm = client.Post("/confirm", dialog.headers(origin), dialog.form());
+    require(first_confirm && repeated_confirm && first_confirm->status == 303 &&
+                repeated_confirm->status == 303 && creates == 3,
+            "repeated confirmation creates one reservation and one payment");
+    wait_payment = true;
+    const auto pending_reply = search_response(
+        client, dialog.headers(origin), {{"csrf", dialog.csrf}, {"query", "Я оплатил"}}, 303);
+    const auto dialog_pending = client.Get("/", dialog.headers(origin));
+    require(pending_reply == "/?notice=checked" && dialog_pending &&
+                dialog_pending->body.find("Ожидаем оплату") != std::string::npos &&
+                dialog_pending->body.find("В резерве мест: 3") != std::string::npos,
+            "a payment message checks the saved payment and keeps a pending reservation");
+    wait_payment = false;
+    const auto succeeded_reply = search_response(
+        client, dialog.headers(origin), {{"csrf", dialog.csrf}, {"query", "Я оплатил"}}, 303);
+    const auto dialog_paid = client.Get("/", dialog.headers(origin));
+    require(succeeded_reply == "/" && dialog_paid &&
+                dialog_paid->body.find("Запись подтверждена") != std::string::npos &&
+                dialog_paid->body.find("3 участника") != std::string::npos && creates == 3,
+            "a repeated payment message confirms one three-seat booking");
+
+    auto party_dialog = open(client, true, true);
+    const auto party_question =
+        search_response(client, party_dialog.headers(origin),
+                        {{"csrf", party_dialog.csrf}, {"query", "Хочу на керамику"}}, 422);
+    const auto party_found =
+        search_response(client, party_dialog.headers(origin),
+                        {{"csrf", party_dialog.csrf}, {"query", "Нас двое"}}, 303);
+    const auto party_quote = client.Get("/", party_dialog.headers(origin));
+    require(party_question.find("Сколько человек будет на занятии?") != std::string::npos &&
+                party_found == "/" && party_quote &&
+                party_quote->body.find("4 000 ₽") != std::string::npos && creates == 3,
+            "a group answer retains the original activity without another payment");
+    const auto reject = [&](const std::string& text, const std::string& explanation) {
+        auto browser = open(client, true, true);
+        const auto page = search_response(client, browser.headers(origin),
+                                          {{"csrf", browser.csrf}, {"query", text}}, 422);
+        require(page.find(explanation) != std::string::npos && creates == 3,
+                "catalog constraints reject a mismatch without payment");
+    };
+    reject("Хочу на керамику втроём до 3000", "В этот бюджет подходящего сеанса нет");
+    reject("Хочу на керамику втроём в 18:00", "Сеанса на указанную дату или время нет");
+    reject("Хочу на керамику втроём с ребёнком, ему 17",
+           "Для указанного возраста подходящего сеанса нет");
     test_welcome(client, origin, wait_payment);
 }
 
@@ -592,8 +659,12 @@ void test_limited_search_routes() {
         origin,
         [&](const std::string& query) -> booking::Selection {
             ++interpreted;
-            if (query == natural)
-                return {Action::search, 3};
+            if (query == natural) {
+                booking::Selection selection{Action::search, 3};
+                selection.date = "12-05";
+                selection.time = "17:00";
+                return selection;
+            }
             if (query == missing_session)
                 return {Action::no_session};
             if (query == "Хочу на керамику вдвоём")
