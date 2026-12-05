@@ -262,6 +262,32 @@ long long issue_available_quote(PGconn& db, const std::string& studio, const std
     return issue(db, studio, owner, session_id, party_size, demo, true);
 }
 
+bool allow_search(PGconn& db, const std::string& studio, const std::string& owner) {
+    if (studio.empty() || studio.size() > 64 || owner.empty())
+        return false;
+    Transaction transaction(db);
+    query(db, "SELECT pg_advisory_xact_lock(719230004::bigint)");
+    const auto slot = query(db, R"SQL(
+        WITH request AS (
+            SELECT (statement_timestamp() AT TIME ZONE 'UTC')::date AS utc_day,
+                   $1::text AS studio, sha256(convert_to($2::text, 'UTF8')) AS owner_hash
+        ), expired AS (
+            DELETE FROM search_daily_usage WHERE utc_day < (SELECT utc_day FROM request)
+        ), used AS (
+            SELECT COALESCE(max(u.daily_slot), 0) AS total,
+                   COALESCE(max(u.owner_slot) FILTER
+                       (WHERE u.studio=r.studio AND u.owner_hash=r.owner_hash), 0) AS visitor
+            FROM search_daily_usage u JOIN request r ON u.utc_day=r.utc_day
+        )
+        INSERT INTO search_daily_usage (utc_day, daily_slot, studio, owner_hash, owner_slot)
+        SELECT utc_day, total+1, studio, owner_hash, visitor+1 FROM request CROSS JOIN used
+        WHERE total < 100 AND visitor < 3 RETURNING daily_slot
+    )SQL",
+                            {studio, owner});
+    transaction.commit();
+    return PQntuples(slot.get()) == 1;
+}
+
 Confirmation order_card(PGconn& db, const std::string& studio, const std::string& owner,
                         long long order_id, const std::string& shop) {
     return read(db, {studio, owner, shop, std::to_string(order_id)}).card;

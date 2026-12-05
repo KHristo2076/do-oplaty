@@ -12,6 +12,7 @@
 
 void test_web();
 void test_local_search();
+void test_search_gateway();
 void test_yookassa();
 
 namespace {
@@ -503,6 +504,61 @@ void test_available_quotes(PGconn& db) {
     expect_row(db, "SELECT count(*)=1 AND sum(available)=3 FROM sessions WHERE demo_template_id=10",
                "demo quote must not reserve the independent seats");
 }
+void test_search_allowances(PGconn& setup) {
+    using booking::allow_search;
+    execute(setup, "CREATE SCHEMA quota_test; CREATE TABLE quota_test.search_daily_usage "
+                   "(LIKE public.search_daily_usage INCLUDING ALL)");
+    auto primary = connect();
+    auto secondary = connect();
+    for (auto* db : {primary.get(), secondary.get()})
+        execute(*db, "SET search_path = quota_test; "
+                     "SELECT set_config('TimeZone', CASE WHEN "
+                     "EXTRACT(hour FROM statement_timestamp() AT TIME ZONE 'UTC') < 12 "
+                     "THEN 'Etc/GMT+12' ELSE 'Pacific/Kiritimati' END, false)");
+    expect(!allow_search(*primary, "", "visitor") && !allow_search(*primary, "pottery", ""),
+           "empty identities cannot consume search allowances");
+    execute(*primary, R"SQL(
+        INSERT INTO search_daily_usage (utc_day,daily_slot,studio,owner_hash,owner_slot)
+        SELECT (CURRENT_TIMESTAMP AT TIME ZONE 'UTC')::date-1, n, 'pottery',
+               sha256(convert_to('visitor', 'UTF8')), n FROM generate_series(1,3) n
+    )SQL");
+    expect(allow_search(*primary, "pottery", "visitor") &&
+               allow_search(*secondary, "pottery", "visitor"),
+           "a new UTC day renews the allowance");
+    expect_row(*primary, R"SQL(
+        SELECT count(*)=2 AND bool_and(utc_day=(CURRENT_TIMESTAMP AT TIME ZONE 'UTC')::date
+                                       AND utc_day<>CURRENT_DATE) FROM search_daily_usage
+    )SQL",
+               "expired usage is removed and admitted calls use the UTC day");
+
+    const auto race = [&](const std::string& first_studio, const std::string& second_studio) {
+        std::promise<void> start;
+        auto gate = start.get_future().share();
+        const auto request = [&](PGconn& connection, const std::string& studio) {
+            expect(gate.wait_for(3s) == std::future_status::ready, "allowance race timed out");
+            return allow_search(connection, studio, "visitor");
+        };
+        auto a = std::async(std::launch::async, [&] { return request(*primary, first_studio); });
+        auto b = std::async(std::launch::async, [&] { return request(*secondary, second_studio); });
+        start.set_value();
+        return static_cast<int>(a.get()) + static_cast<int>(b.get());
+    };
+    expect(race("pottery", "pottery") == 1 && !allow_search(*secondary, "pottery", "visitor"),
+           "competing requests cannot exceed the visitor's third slot");
+    expect(allow_search(*primary, "drawing", "visitor"),
+           "visitors have separate studio allowances");
+    expect_row(*primary, "SELECT count(*)=4 FROM search_daily_usage",
+               "a declined visitor does not consume a global slot");
+    execute(*primary, R"SQL(
+        INSERT INTO search_daily_usage (utc_day,daily_slot,studio,owner_hash,owner_slot)
+        SELECT (CURRENT_TIMESTAMP AT TIME ZONE 'UTC')::date,n,'fixture',sha256(convert_to(n::text,'UTF8')),1
+        FROM generate_series(5,99) n
+    )SQL");
+    expect(race("studio-a", "studio-b") == 1 && !allow_search(*primary, "fresh", "new"),
+           "all studios and independent connections share the hundredth slot");
+    expect_row(*secondary, "SELECT count(*)=100 FROM search_daily_usage",
+               "a full day has at most one hundred consumed slots");
+}
 } // namespace
 
 int main() {
@@ -518,7 +574,9 @@ int main() {
         test_invalid_creation(*db);
         test_demo_sessions(*db);
         test_available_quotes(*db);
+        test_search_allowances(*db);
         test_local_search();
+        test_search_gateway();
         test_web();
         test_yookassa();
         std::cout << "Order confirmation integration tests passed\n";

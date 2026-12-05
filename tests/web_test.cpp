@@ -308,6 +308,89 @@ void test_search_routes() {
                 queries == count,
             "manual selection is priced from the catalog without payment or interpretation");
 }
+
+void test_limited_search_routes() {
+    using Action = booking::Selection::Action;
+    constexpr auto origin = "https://book.example.test";
+    constexpr auto shop = "search-limit-fixture";
+    const std::string natural =
+        "Можно ли 5 декабря в 17:00 заняться лепкой всей семьёй из трёх человек?";
+    require(booking::interpret_local(natural).action != Action::search,
+            "fixture exercises a distinct search capability");
+    std::atomic<int> interpreted = 0, created = 0;
+    LocalServer app;
+    booking::configure_web(
+        app.server, shop,
+        [&](long long amount, long long id) {
+            ++created;
+            return booking::Payment{"limited-" + std::to_string(id),
+                                    "https://example.invalid/checkout",
+                                    "pending",
+                                    amount,
+                                    "RUB",
+                                    shop};
+        },
+        [&](const std::string& id) {
+            return booking::Payment{id, {}, "succeeded", 600000, "RUB", shop};
+        },
+        origin,
+        [&](const std::string& query) -> booking::Selection {
+            ++interpreted;
+            if (query == natural)
+                return {Action::search, 3};
+            if (query == "Хочу на керамику вдвоём")
+                return {Action::clarify};
+            if (query == "Хочу на керамику втроём")
+                return {Action::unavailable};
+            throw std::runtime_error("unavailable fixture");
+        },
+        {}, true);
+    const int port = app.server.bind_to_any_port("127.0.0.1");
+    require(port > 0, "bind metered search fixture");
+    app.worker = std::thread([&] { app.server.listen_after_bind(); });
+    app.server.wait_until_ready();
+    httplib::Client client("127.0.0.1", port);
+    client.set_default_headers({{"Host", "book.example.test"}});
+    const auto search = [&](const Browser& owner, const std::string& text) {
+        auto result = client.Post("/search", owner.headers(origin),
+                                  httplib::Params{{"csrf", owner.csrf}, {"query", text}});
+        require(result && result->status == 303, "metered search redirects");
+        return result->get_header_value("Location");
+    };
+    auto first = open(client, true, true);
+    require(search(first, natural) == "/" && interpreted == 1 && created == 0,
+            "interpret more complex request once");
+    auto quote = client.Get("/", first.headers(origin));
+    require(quote && quote->body.find("6 000 ₽") != std::string::npos,
+            "price is determined from catalog");
+    first.id = hidden(quote->body, "order_id");
+    auto confirm = client.Post("/confirm", first.headers(origin), first.form());
+    auto check = client.Post("/check", first.headers(origin), first.form());
+    require(confirm && confirm->status == 303 && check && check->status == 303 &&
+                search(first, natural) == "/" && interpreted == 1 && created == 1,
+            "payment and repeat search use the stored order");
+
+    const auto capped = open(client, true, true);
+    require(search(capped, std::string(481, 'x')) == "/?search=input" && interpreted == 1,
+            "invalid input is free");
+    require(search(capped, "Хочу на керамику вдвоём") == "/?search=clarify",
+            "honor requested clarification");
+    require(search(capped, "Хочу на керамику втроём") == "/?search=none",
+            "honor unsupported request");
+    require(search(capped, "Незнакомая фраза") == "/?search=manual" && interpreted == 4,
+            "manual choice after callback error");
+    require(search(capped, natural) == "/?search=manual" && interpreted == 4,
+            "over-limit unknown request stays manual");
+    require(search(capped, "Хочу на керамику вдвоём") == "/" && interpreted == 4,
+            "over-limit known request resolves locally");
+    auto local = client.Get("/", capped.headers(origin));
+    require(local && local->body.find("4 000 ₽") != std::string::npos,
+            "fallback quote comes from catalog");
+
+    const auto retry = open(client, true, true);
+    require(search(retry, "Керамика для троих") == "/" && interpreted == 5 && created == 1,
+            "known request recovers from callback exception without a payment");
+}
 } // namespace
 
 // Exercise the real HTTP handlers against the temporary database. Only the two
@@ -321,8 +404,9 @@ void test_web() {
           "https://user@jury.example.test", "https://jury.example.test:99999"})
         expect_startup_failure({"YOOKASSA_MCP_TOKEN=fixture", "YOOKASSA_SHOP_ID=fixture",
                                 "DO_OPLATY_PUBLIC_ORIGIN=" + std::string(invalid)});
-    for (const auto* invalid : {"DO_OPLATY_SESSION_ID=0", "DO_OPLATY_SESSION_ID=xx",
-                                "DO_OPLATY_STUDIO=invalid/slug", "DO_OPLATY_STUDIO_NAME= "})
+    for (const auto* invalid :
+         {"DO_OPLATY_SESSION_ID=0", "DO_OPLATY_SESSION_ID=xx", "DO_OPLATY_STUDIO=invalid/slug",
+          "DO_OPLATY_STUDIO_NAME= ", "DO_OPLATY_SEARCH_ENDPOINT=https://search.example.invalid"})
         expect_startup_failure({"YOOKASSA_MCP_TOKEN=fixture", "YOOKASSA_SHOP_ID=fixture", invalid});
     std::unique_ptr<PGconn, decltype(&PQfinish)> db(PQconnectdb(""), PQfinish);
     require(db && PQstatus(db.get()) == CONNECTION_OK &&
@@ -425,4 +509,5 @@ void test_web() {
             "an unknown payment keeps reserved seats and offers a read-only refresh");
     test_public_routes();
     test_search_routes();
+    test_limited_search_routes();
 }

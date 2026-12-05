@@ -7,6 +7,7 @@
 #include <fstream>
 #include <httplib.h>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <string_view>
 
@@ -247,9 +248,11 @@ std::string search_html(const std::string& csrf, const std::string& flag,
     const std::string token = "<input type='hidden' name='csrf' value='" + csrf + "'>";
     html +=
         "<form method='post' action='/search' class='search-form'>" + token +
-        "<label for='query'>Какое занятие ищете и сколько вас?</label>"
+        "<label for='query'>Укажите занятие, дату и число участников.</label>"
         "<input type='text' id='query' name='query' maxlength='240' required autocomplete='off' "
-        "placeholder='Хочу на керамику втроём'><button class='primary'>Найти "
+        "aria-describedby='query-hint' "
+        "placeholder='Хочу на керамику втроём'><p id='query-hint'>Контактные данные не "
+        "нужны.</p><button class='primary'>Найти "
         "занятие</button></form>"
         "<form method='post' action='/choose' class='search-form manual'>" +
         token +
@@ -261,6 +264,14 @@ std::string search_html(const std::string& csrf, const std::string& flag,
         "<button class='secondary'>Посмотреть "
         "стоимость</button></form></section></main></body></html>";
     return html;
+}
+
+std::optional<Selection> try_search(const Interpret& interpret, const std::string& query) {
+    try {
+        return interpret(query);
+    } catch (...) {
+        return std::nullopt;
+    }
 }
 
 std::string card_html(const Confirmation& card, long long id, const std::string& csrf,
@@ -329,7 +340,7 @@ const char* notice_for(const std::string& flag) {
 void configure_web(httplib::Server& server, std::string shop,
                    std::function<Payment(long long amount_kopecks, long long order_id)> create,
                    std::function<Payment(const std::string&)> get, std::string public_origin,
-                   Interpret interpret, StudioSettings studio) {
+                   Interpret interpret, StudioSettings studio, bool limited_interpret) {
     constexpr std::string_view slug_chars = "abcdefghijklmnopqrstuvwxyz0123456789_-";
     if (studio.session_id <= 0 || !valid_line(studio.name, 128) || studio.id.empty() ||
         studio.id.size() > 64 || studio.id.front() == '_' || studio.id.front() == '-' ||
@@ -403,38 +414,45 @@ void configure_web(httplib::Server& server, std::string shop,
                         "text/html; charset=utf-8");
     });
     if (interpret) {
-        auto choose = [studio, public_demo, owner_cookie, csrf_cookie,
+        auto choose = [studio, public_demo, owner_cookie, csrf_cookie, limited_interpret,
                        interpret = std::move(interpret)](const httplib::Request& req,
                                                          httplib::Response& res) {
             const auto owner = cookie(req, owner_cookie);
             if (!valid_form(req, owner, cookie(req, csrf_cookie)))
                 return message(res, 403, "Обновите страницу и повторите запрос.");
+            const bool search = req.path == "/search";
+            const auto query = req.get_param_value("query");
+            bool call_interpreter = true;
             {
                 auto db = connect();
                 if (find_quote(*db, studio.id, owner))
                     return res.set_redirect("/", 303);
+                if (search) {
+                    if (req.get_param_value_count("query") != 1 || !valid_line(query, 480))
+                        return res.set_redirect("/?search=input", 303);
+                    if (limited_interpret)
+                        call_interpreter = allow_search(*db, studio.id, owner);
+                }
             }
             int party = 0;
-            if (req.path == "/choose") {
+            if (!search) {
                 const auto raw = req.get_param_value("party_size");
                 if (req.get_param_value_count("party_size") != 1 || raw.size() != 1 ||
                     raw[0] < '1' || raw[0] > '3')
                     return message(res, 400, "Выберите от одного до трёх участников.");
                 party = raw[0] - '0';
             } else {
-                const auto query = req.get_param_value("query");
-                if (req.get_param_value_count("query") != 1 || !valid_line(query, 480))
-                    return res.set_redirect("/?search=input", 303);
-                try {
-                    const auto selection = interpret(query);
-                    if (selection.action == Selection::Action::clarify)
-                        return res.set_redirect("/?search=clarify", 303);
-                    if (selection.action != Selection::Action::search)
-                        return res.set_redirect("/?search=none", 303);
-                    party = selection.party_size;
-                } catch (const std::exception&) {
-                    return res.set_redirect("/?search=manual", 303);
+                auto selection = call_interpreter ? try_search(interpret, query) : std::nullopt;
+                if (!selection) {
+                    selection = interpret_local(query);
+                    if (selection->action != Selection::Action::search)
+                        return res.set_redirect("/?search=manual", 303);
                 }
+                if (selection->action == Selection::Action::clarify)
+                    return res.set_redirect("/?search=clarify", 303);
+                if (selection->action != Selection::Action::search)
+                    return res.set_redirect("/?search=none", 303);
+                party = selection->party_size;
             }
             if (party < 1)
                 return res.set_redirect("/?search=none", 303);

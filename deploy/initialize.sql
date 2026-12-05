@@ -12,6 +12,10 @@ SELECT to_regclass('public.demo_session_id_seq') IS NULL AS needs_demo \gset
 \if :needs_demo
   \ir ../db/migrations/003_demo_sessions.sql
 \endif
+SELECT to_regclass('public.search_daily_usage') IS NULL AS needs_search \gset
+\if :needs_search
+  \ir ../db/migrations/004_search_limits.sql
+\endif
 
 BEGIN;
 SELECT (:'studio' COLLATE "C" ~ '^[a-z0-9][a-z0-9_-]{0,63}$'
@@ -51,6 +55,7 @@ GRANT SELECT, INSERT, UPDATE ON sessions, payment_attempts TO do_oplaty_web;
 GRANT SELECT, INSERT ON orders, demo_quotes, reservations, bookings TO do_oplaty_web;
 GRANT UPDATE(id) ON orders TO do_oplaty_web;
 GRANT DELETE ON reservations TO do_oplaty_web;
+GRANT SELECT, INSERT, DELETE ON search_daily_usage TO do_oplaty_web;
 GRANT USAGE ON SEQUENCE order_id_seq, demo_session_id_seq TO do_oplaty_web;
 \endif
 COMMIT;
