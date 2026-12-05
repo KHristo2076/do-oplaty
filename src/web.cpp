@@ -281,6 +281,8 @@ std::string card_html(const Confirmation& card, long long id, const std::string&
         page_header(studio_name, id) + "<section aria-labelledby='title' class='card";
     if (card.status == Status::succeeded)
         html += " paid";
+    else if (card.status == Status::pending)
+        html += " pending";
     html += "'><div class='state'><strong>" + std::string(state) + "</strong><span class='seats'>" +
             seats +
             "</span></div><h1 id='title'>Керамика для семьи</h1><dl><div><dt>Дата и время</dt>"
@@ -292,12 +294,12 @@ std::string card_html(const Confirmation& card, long long id, const std::string&
         html +=
             "<p class='notice'>В резерве мест: " + std::to_string(card.reserved_seats) + ".</p>";
     if (public_demo)
-        html +=
-            "<p class='notice'><strong>Тестовый магазин ЮKassa.</strong> Для оплаты используйте "
-            "только <a "
-            "href='https://yookassa.ru/developers/payment-acceptance/testing-and-going-live/"
-            "testing' "
-            "target='_blank' rel='noopener noreferrer'>реквизиты тестовой карты</a>.</p>";
+        html += "<p class='notice demo-note'><strong>Тестовый магазин ЮKassa.</strong> Для оплаты "
+                "используйте "
+                "только <a "
+                "href='https://yookassa.ru/developers/payment-acceptance/testing-and-going-live/"
+                "testing' "
+                "target='_blank' rel='noopener noreferrer'>реквизиты тестовой карты</a>.</p>";
     const bool unknown_payment = card.status == Status::reconciling && card.payment_id.empty();
     if (unknown_payment) {
         html += "<p class='notice'>";

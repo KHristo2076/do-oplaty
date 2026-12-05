@@ -8,6 +8,7 @@ Requires=postgresql.service
 User=do_oplaty_web
 Group=do_oplaty_web
 WorkingDirectory=/opt/do-oplaty/current
+ExecStartPre=/usr/bin/test -r /opt/do-oplaty/current/web/card.css
 ExecStart=/opt/do-oplaty/current/do-oplaty
 Environment=PGHOST=/var/run/postgresql PGDATABASE=do_oplaty PGUSER=do_oplaty_web PGCONNECT_TIMEOUT=5 DO_OPLATY_PORT=18091
 EnvironmentFile=/etc/do-oplaty/store.env

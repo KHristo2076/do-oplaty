@@ -464,7 +464,11 @@ void test_web() {
     };
     const auto host = client.Get("/", httplib::Headers{{"Host", "other.invalid"}});
     require(host && host->status == 403, "wrong host refused");
-    require(body("/card.css", headers).find(".card") != std::string::npos, "card stylesheet");
+    const auto styles = client.Get("/card.css", headers);
+    require(styles && styles->status == 200 &&
+                styles->get_header_value("Content-Type") == "text/css; charset=utf-8" &&
+                styles->body.find(".card") != std::string::npos,
+            "card stylesheet is served as CSS");
     post("/confirm", user.headers("https://other.invalid"), user.form(), 403);
     post("/confirm", headers, {{"order_id", user.id}, {"csrf", "incorrect"}}, 403);
     post("/confirm", headers, {{"order_id", "invalid"}, {"csrf", user.csrf}}, 400);
