@@ -241,6 +241,14 @@ button, .button {
   line-height: 1.5;
 }
 
+.search-result {
+  padding: 12px 14px;
+  border-left: 3px solid #92542e;
+  border-radius: 0 9px 9px 0;
+  background: #f6e8dc;
+  color: #49382e;
+}
+
 .demo-note {
   padding: 12px 14px;
   border-radius: 10px;

@@ -607,7 +607,7 @@ void test_search_allowances(PGconn& setup) {
     execute(*primary, R"SQL(
         INSERT INTO search_daily_usage (utc_day,daily_slot,studio,owner_hash,owner_slot)
         SELECT (CURRENT_TIMESTAMP AT TIME ZONE 'UTC')::date-1, n, 'pottery',
-               sha256(convert_to('visitor', 'UTF8')), n FROM generate_series(1,3) n
+               sha256(convert_to('visitor', 'UTF8')), n FROM generate_series(1,12) n
     )SQL");
     expect(allow_search(*primary, "pottery", "visitor") &&
                allow_search(*secondary, "pottery", "visitor"),
@@ -630,16 +630,18 @@ void test_search_allowances(PGconn& setup) {
         start.set_value();
         return static_cast<int>(a.get()) + static_cast<int>(b.get());
     };
+    for (int consumed = 2; consumed < 11; ++consumed)
+        expect(allow_search(*primary, "pottery", "visitor"), "visitor still has an unused slot");
     expect(race("pottery", "pottery") == 1 && !allow_search(*secondary, "pottery", "visitor"),
-           "competing requests cannot exceed the visitor's third slot");
+           "competing requests cannot exceed the visitor's twelfth slot");
     expect(allow_search(*primary, "drawing", "visitor"),
            "visitors have separate studio allowances");
-    expect_row(*primary, "SELECT count(*)=4 FROM search_daily_usage",
+    expect_row(*primary, "SELECT count(*)=13 FROM search_daily_usage",
                "a declined visitor does not consume a global slot");
     execute(*primary, R"SQL(
         INSERT INTO search_daily_usage (utc_day,daily_slot,studio,owner_hash,owner_slot)
         SELECT (CURRENT_TIMESTAMP AT TIME ZONE 'UTC')::date,n,'fixture',sha256(convert_to(n::text,'UTF8')),1
-        FROM generate_series(5,99) n
+        FROM generate_series(14,99) n
     )SQL");
     expect(race("studio-a", "studio-b") == 1 && !allow_search(*primary, "fresh", "new"),
            "all studios and independent connections share the hundredth slot");

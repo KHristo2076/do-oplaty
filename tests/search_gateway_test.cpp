@@ -87,6 +87,19 @@ void test_search_gateway() {
            Action::unavailable);
     expect(choose(decision("unavailable", "other")).action == Action::unavailable);
     expect(choose(decision("search", "other")).action == Action::unavailable);
+    response = envelope(decision("clarify", "other", "10", "null", "\"13:00\"", "true"));
+    expect(
+        lookup("Хотим всей сеьей из 10 человек по прыгать с паращутом 5 декабря в 13:00").action ==
+        Action::unavailable);
+    expect(choose(decision("clarify", "other", "null", "null", "null", "true")).action ==
+           Action::unavailable);
+    response = envelope(decision("search", "ceramics", "10"));
+    const auto large = lookup("Нас десять человек, хотим на керамику");
+    expect(large.action == Action::search && large.party_size == 10);
+    expect(choose(decision("unavailable", "ceramics", "10")).party_size == 10);
+    expect(choose(decision("search", "ceramics", "1000")).party_size == 1000);
+    expect(choose(decision("search", "ceramics", "10", "null", "\"13:00\"")).action ==
+           Action::unavailable);
     expect(choose(decision("clarify")).action == Action::clarify);
     expect(choose(decision("search", "ceramics", "null")).action == Action::clarify);
     expect(choose(decision("search", "unspecified")).action == Action::clarify);
@@ -94,7 +107,7 @@ void test_search_gateway() {
            Action::clarify);
     for (
         const auto& output :
-        {decision("book"), decision("search", "bad"), decision("search", "ceramics", "9"),
+        {decision("book"), decision("search", "bad"), decision("search", "ceramics", "1001"),
          decision("search", "ceramics", "1.0"), decision("search", "ceramics", "1", "false"),
          decision("search", "ceramics", "2", "\"2026-02-30\""),
          decision("search", "ceramics", "2", "\"20xx-12-05\""),

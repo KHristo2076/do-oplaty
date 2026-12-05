@@ -16,6 +16,13 @@ SELECT to_regclass('public.search_daily_usage') IS NULL AS needs_search \gset
 \if :needs_search
   \ir ../db/migrations/004_search_limits.sql
 \endif
+SELECT NOT EXISTS (
+  SELECT 1 FROM pg_constraint WHERE conrelid = 'public.search_daily_usage'::regclass
+    AND conname = 'search_daily_usage_owner_slot_limit_12'
+) AS needs_visitor_limit \gset
+\if :needs_visitor_limit
+  \ir ../db/migrations/005_search_visitor_limit.sql
+\endif
 
 BEGIN;
 SELECT (:'studio' COLLATE "C" ~ '^[a-z0-9][a-z0-9_-]{0,63}$'

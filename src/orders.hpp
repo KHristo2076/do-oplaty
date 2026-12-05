@@ -59,7 +59,7 @@ long long issue_available_quote(PGconn& db, const std::string& studio, const std
                                 long long replace_current = 0);
 
 // Commits one search allowance before an external request. All studios share 100 daily
-// slots; a visitor may use three per studio per UTC day. A database error stops the request.
+// slots. A visitor may use twelve per studio per UTC day. A database error stops the request.
 bool allow_search(PGconn& db, const std::string& studio, const std::string& owner);
 
 Confirmation order_card(PGconn& db, const std::string& studio, const std::string& owner,

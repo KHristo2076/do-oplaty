@@ -315,7 +315,7 @@ bool allow_search(PGconn& db, const std::string& studio, const std::string& owne
         )
         INSERT INTO search_daily_usage (utc_day, daily_slot, studio, owner_hash, owner_slot)
         SELECT utc_day, total+1, studio, owner_hash, visitor+1 FROM request CROSS JOIN used
-        WHERE total < 100 AND visitor < 3 RETURNING daily_slot
+        WHERE total < 100 AND visitor < 12 RETURNING daily_slot
     )SQL",
                             {studio, owner});
     transaction.commit();

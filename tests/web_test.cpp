@@ -52,6 +52,20 @@ std::string hidden(const std::string& html, const std::string& name) {
     return html.substr(pos, html.find('\'', pos) - pos);
 }
 
+std::string search_response(httplib::Client& client, const httplib::Headers& headers,
+                            const httplib::Params& params, int status) {
+    const auto result = client.Post("/search", headers, params);
+    require(result && result->status == status, "expected search response status");
+    if (status == 303)
+        return result->get_header_value("Location");
+    require(!result->has_header("Location") &&
+                result->get_header_value("Content-Type") == "text/html; charset=utf-8" &&
+                result->body.find("class='notice search-result' role='status'") !=
+                    std::string::npos,
+            "search feedback is rendered directly without putting text in a URL");
+    return result->body;
+}
+
 struct Browser {
     std::string cookies, csrf, id;
     httplib::Headers headers(const std::string& origin) const {
@@ -257,12 +271,14 @@ void test_welcome(httplib::Client& client, const std::string& origin,
                     std::string::npos &&
                 hidden(welcome, "replace_current") == visitor.id,
             "invitation opens a blank search with optional manual choice");
-    auto error = post(
-        "/search",
-        {{"csrf", visitor.csrf}, {"query", "Хочу на керамику"}, {"replace_current", visitor.id}});
-    require(error == "/welcome?search=clarify" &&
-                hidden(body(error), "replace_current") == visitor.id,
-            "clarification stays on the invitation");
+    auto error = search_response(
+        client, headers,
+        {{"csrf", visitor.csrf}, {"query", "Хочу на керамику"}, {"replace_current", visitor.id}},
+        422);
+    require(error.find("Нужны уточнения") != std::string::npos &&
+                error.find("value='Хочу на керамику'") != std::string::npos &&
+                hidden(error, "replace_current") == visitor.id,
+            "clarification retains editable text and the active invitation");
     require(post("/choose",
                  {{"csrf", visitor.csrf}, {"party_size", "9"}, {"replace_current", visitor.id}}) ==
                 "/welcome?search=group",
@@ -332,26 +348,35 @@ void test_search_routes() {
     client.set_default_headers({{"Host", "find.example.test"}});
     auto visitor = open(client, true, true);
     const auto headers = visitor.headers(origin);
-    const auto search = [&](const std::string& text) {
-        auto res = client.Post("/search", headers,
-                               httplib::Params{{"csrf", visitor.csrf}, {"query", text}});
-        require(res && res->status == 303, "search redirects without input in URL");
-        return res->get_header_value("Location");
+    const auto search = [&](const std::string& text, int status = 303) {
+        return search_response(client, headers, {{"csrf", visitor.csrf}, {"query", text}}, status);
     };
     auto csrf = client.Post("/search", headers,
                             httplib::Params{{"csrf", "bad"}, {"query", "керамика втроём"}});
     require(csrf && csrf->status == 403, "search requires CSRF token");
     for (const std::string& q :
-         {std::string(481, 'x'), std::string("a\nb"), std::string(1, char(0xff))})
-        require(search(q) == "/?search=input", "invalid query is rejected");
+         {std::string(481, 'x'), std::string("a\nb"), std::string(1, char(0xff))}) {
+        const auto invalid = search(q, 422);
+        require(invalid.find("Введите короткий запрос") != std::string::npos &&
+                    invalid.find(q) == std::string::npos,
+                "invalid input is rejected and omitted");
+    }
     require(queries == 0 && creates == 0, "invalid requests have no side effects");
-    require(search("Хочу на керамику") == "/?search=clarify", "ask for group size");
-    require(search("Хочу на керамику вчетвером") == "/?search=full",
+    require(search("Хочу на керамику", 422).find("value='Хочу на керамику'") != std::string::npos,
+            "clarification retains submitted text");
+    require(search("Хочу на керамику вчетвером", 422).find("недостаточно свободных мест") !=
+                std::string::npos,
             "catalog checks actual capacity");
-    require(search("Сбой") == "/?search=manual", "failed search keeps manual choice");
-    auto manual_page = client.Get("/?search=manual", headers);
-    require(manual_page && manual_page->body.find("Выберите занятие вручную") != std::string::npos,
-            "manual fallback visible");
+    const auto failure = search("Сбой", 503);
+    require(failure.find("Сервис поиска временно недоступен") != std::string::npos &&
+                failure.find("action='/choose'") != std::string::npos,
+            "failed search keeps manual choice");
+    const std::string markup = R"(Керамика <семья> & "утро" 'зал')";
+    const auto escaped = search(markup, 422);
+    require(escaped.find("value='Керамика &lt;семья&gt; &amp; &quot;утро&quot; &#39;зал&#39;'") !=
+                    std::string::npos &&
+                escaped.find(markup) == std::string::npos,
+            "editable text is escaped in its attribute");
     require(search("Хочу на керамику втроём") == "/", "matching quote");
     auto quote = client.Get("/", headers);
     require(quote && quote->body.find("6 000 ₽") != std::string::npos &&
@@ -417,19 +442,27 @@ void test_search_routes() {
                     std::string::npos &&
                 hidden(restart->body, "previous") == visitor.id,
             "new search links back to authorized paid booking");
-    for (const auto& [path, field] :
-         {std::pair{"/search", "query"}, std::pair{"/choose", "party_size"}}) {
-        auto result = client.Post(
-            path, headers,
-            httplib::Params{{"csrf", visitor.csrf}, {"previous", visitor.id}, {field, ""}});
-        require(result && result->status == 303 &&
-                    result->get_header_value("Location").ends_with("&previous=" + visitor.id),
-                "form error preserves previous ID");
-        auto retry_page = client.Get(result->get_header_value("Location"), headers);
-        require(retry_page && retry_page->body.find("class='return-link' href='" + archived_url +
-                                                    "'") != std::string::npos,
-                "previous order accessible after form error");
-    }
+    const auto invalid_search = search_response(
+        client, headers, {{"csrf", visitor.csrf}, {"previous", visitor.id}, {"query", ""}}, 422);
+    require(hidden(invalid_search, "previous") == visitor.id &&
+                invalid_search.find("class='return-link' href='" + archived_url + "'") !=
+                    std::string::npos,
+            "search feedback preserves the authorized previous booking");
+    const auto foreign_search = search_response(
+        client, headers,
+        {{"csrf", visitor.csrf}, {"previous", hidden(one->body, "order_id")}, {"query", ""}}, 422);
+    require(foreign_search.find("class='return-link'") == std::string::npos,
+            "search feedback does not link another owner's archived booking");
+    auto manual_error = client.Post(
+        "/choose", headers,
+        httplib::Params{{"csrf", visitor.csrf}, {"previous", visitor.id}, {"party_size", ""}});
+    require(manual_error && manual_error->status == 303 &&
+                manual_error->get_header_value("Location").ends_with("&previous=" + visitor.id),
+            "invalid manual choice preserves previous ID");
+    auto retry_page = client.Get(manual_error->get_header_value("Location"), headers);
+    require(retry_page && retry_page->body.find("class='return-link' href='" + archived_url +
+                                                "'") != std::string::npos,
+            "previous order accessible after manual form error");
     auto historic = client.Get(archived_url, headers);
     require(historic && historic->body.find("Запись подтверждена") != std::string::npos &&
                 historic->body.find("action='/start'") == std::string::npos &&
@@ -474,6 +507,8 @@ void test_limited_search_routes() {
     constexpr auto shop = "search-limit-fixture";
     const std::string natural =
         "Можно ли 5 декабря в 17:00 заняться лепкой всей семьёй из трёх человек?";
+    const std::string unsupported =
+        "Хотим всей сеьей из 10 человек по прыгать с паращутом 5 декабря в 13:00";
     require(booking::interpret_local(natural).action != Action::search,
             "fixture exercises a distinct search capability");
     std::atomic<int> interpreted = 0, created = 0;
@@ -499,7 +534,7 @@ void test_limited_search_routes() {
                 return {Action::search, 3};
             if (query == "Хочу на керамику вдвоём")
                 return {Action::clarify};
-            if (query == "Хочу на керамику втроём")
+            if (query == "Хочу на керамику втроём" || query == unsupported)
                 return {Action::unavailable};
             throw std::runtime_error("unavailable fixture");
         },
@@ -510,11 +545,9 @@ void test_limited_search_routes() {
     app.server.wait_until_ready();
     httplib::Client client("127.0.0.1", port);
     client.set_default_headers({{"Host", "book.example.test"}});
-    const auto search = [&](const Browser& owner, const std::string& text) {
-        auto result = client.Post("/search", owner.headers(origin),
-                                  httplib::Params{{"csrf", owner.csrf}, {"query", text}});
-        require(result && result->status == 303, "metered search redirects");
-        return result->get_header_value("Location");
+    const auto search = [&](const Browser& owner, const std::string& text, int status = 303) {
+        return search_response(client, owner.headers(origin),
+                               {{"csrf", owner.csrf}, {"query", text}}, status);
     };
     auto first = open(client, true, true);
     require(search(first, natural) == "/" && interpreted == 1 && created == 0,
@@ -530,24 +563,43 @@ void test_limited_search_routes() {
             "payment and repeat search use the stored order");
 
     const auto capped = open(client, true, true);
-    require(search(capped, std::string(481, 'x')) == "/?search=input" && interpreted == 1,
+    require(search(capped, std::string(481, 'x'), 422).find("Введите короткий запрос") !=
+                    std::string::npos &&
+                interpreted == 1,
             "invalid input is free");
-    require(search(capped, "Хочу на керамику вдвоём") == "/?search=clarify",
+    require(search(capped, "Хочу на керамику вдвоём", 422).find("Нужны уточнения") !=
+                std::string::npos,
             "honor requested clarification");
-    require(search(capped, "Хочу на керамику втроём") == "/?search=none",
+    require(search(capped, "Хочу на керамику втроём", 422).find("В каталоге нет") !=
+                std::string::npos,
             "honor unsupported request");
-    require(search(capped, "Незнакомая фраза") == "/?search=manual" && interpreted == 4,
+    const auto missed = search(capped, unsupported, 422);
+    require(
+        missed.find(
+            "В каталоге нет такого занятия или сеанса. В демо доступна керамика на 1–3 человек.") !=
+                std::string::npos &&
+            missed.find("value='" + unsupported + "'") != std::string::npos,
+        "unsupported family request shows the catalog limits and keeps the exact wording");
+    for (int request = 4; request < 12; ++request)
+        search(capped, "Хочу на керамику вдвоём", 422);
+    require(search(capped, "Незнакомая фраза", 503).find("Сервис поиска временно недоступен") !=
+                    std::string::npos &&
+                interpreted == 13,
             "manual choice after callback error");
-    require(search(capped, natural) == "/?search=manual" && interpreted == 4,
-            "over-limit unknown request stays manual");
-    require(search(capped, "Хочу на керамику вдвоём") == "/" && interpreted == 4,
+    const auto exhausted = search(capped, natural, 429);
+    require(exhausted.find("Лимит свободных запросов исчерпан. Можно выбрать сеанс вручную.") !=
+                    std::string::npos &&
+                exhausted.find("value='" + natural + "'") != std::string::npos &&
+                exhausted.find("action='/choose'") != std::string::npos && interpreted == 13,
+            "over-limit unknown request stays editable with a manual choice");
+    require(search(capped, "Хочу на керамику вдвоём") == "/" && interpreted == 13,
             "over-limit known request resolves locally");
     auto local = client.Get("/", capped.headers(origin));
     require(local && local->body.find("4 000 ₽") != std::string::npos,
             "fallback quote comes from catalog");
 
     const auto retry = open(client, true, true);
-    require(search(retry, "Керамика для троих") == "/" && interpreted == 5 && created == 1,
+    require(search(retry, "Керамика для троих") == "/" && interpreted == 14 && created == 1,
             "known request recovers from callback exception without a payment");
 }
 } // namespace
