@@ -11,6 +11,7 @@
 #include <thread>
 
 void test_web();
+void test_local_search();
 void test_yookassa();
 
 namespace {
@@ -472,6 +473,36 @@ void test_demo_sessions(PGconn& db) {
     expect_row(db, "SELECT available=0 FROM sessions WHERE id=9",
                "template inventory is unchanged");
 }
+void test_available_quotes(PGconn& db) {
+    using booking::find_quote;
+    using booking::issue_available_quote;
+    execute(db,
+            "INSERT INTO sessions(id,studio,available,price_kopecks) VALUES (10,'open',2,235099)");
+    expect(find_quote(db, "open", "new") == 0 &&
+               issue_available_quote(db, "open", "new", 10, 3, false) == 0 &&
+               find_quote(db, "open", "new") == 0,
+           "a full session must not issue an order");
+    const auto id = issue_available_quote(db, "open", "new", 10, 2, false);
+    const auto quote = booking::order_card(db, "open", "new", id, "shop-a");
+    expect(id > 0 && quote.status == Status::quoted && quote.total_kopecks == 470198 &&
+               quote.reserved_seats == 0 && quote.payment_id.empty(),
+           "use catalog price without reserving");
+    expect_row(db, "SELECT available=2 FROM sessions WHERE id=10",
+               "quote must leave seats available");
+    execute(db, "UPDATE sessions SET available=0 WHERE id=10");
+    expect(find_quote(db, "open", "new") == id && find_quote(db, "other", "new") == 0 &&
+               find_quote(db, "open", "other") == 0 &&
+               issue_available_quote(db, "open", "new", 10, 1, false) == id,
+           "reload and a stale search must preserve the owner's original order");
+    expect(issue_available_quote(db, "open", "other", 10, 1, false) == 0,
+           "new orders must see the latest availability");
+    const auto demo = issue_available_quote(db, "open", "visitor", 10, 3, true);
+    expect(demo > 0 && find_quote(db, "open", "visitor") == demo &&
+               booking::order_card(db, "open", "visitor", demo, "shop-a").total_kopecks == 705297,
+           "public demonstration uses three separate seats and the database template price");
+    expect_row(db, "SELECT count(*)=1 AND sum(available)=3 FROM sessions WHERE demo_template_id=10",
+               "demo quote must not reserve the independent seats");
+}
 } // namespace
 
 int main() {
@@ -486,6 +517,8 @@ int main() {
         test_payment_lifecycle(*db);
         test_invalid_creation(*db);
         test_demo_sessions(*db);
+        test_available_quotes(*db);
+        test_local_search();
         test_web();
         test_yookassa();
         std::cout << "Order confirmation integration tests passed\n";

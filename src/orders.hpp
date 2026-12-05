@@ -45,6 +45,13 @@ long long issue_quote(PGconn& db, const std::string& studio, const std::string& 
 long long issue_demo_quote(PGconn& db, const std::string& studio, const std::string& owner,
                            long long template_session_id, int party_size);
 
+long long find_quote(PGconn& db, const std::string& studio, const std::string& owner);
+
+// Returns the existing visitor order. For a new selection, snapshots catalog price only
+// if the session has the requested capacity. Reserving seats still requires confirmation.
+long long issue_available_quote(PGconn& db, const std::string& studio, const std::string& owner,
+                                long long session_id, int party_size, bool demo);
+
 Confirmation order_card(PGconn& db, const std::string& studio, const std::string& owner,
                         long long order_id, const std::string& shop);
 

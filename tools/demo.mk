@@ -15,16 +15,10 @@ demo-db:
 	if ! "$$bin/pg_ctl" -D "$$data" status >/dev/null; then \
 		"$$bin/pg_ctl" -D "$$data" -l "$(DEMO_HOME)/postgres.log" -w -t 20 start >/dev/null; \
 	fi; \
-	sql() { "$$bin/psql" -X -q -v ON_ERROR_STOP=1 "$$@"; }; \
-	if test "$$(sql -Atc "SELECT to_regclass('public.sessions') IS NULL")" = t; then \
-		sql -f db/schema.sql >/dev/null; \
-	elif test "$$(sql -Atc "SELECT to_regclass('public.demo_quotes') IS NULL")" = t; then \
-		sql -f db/migrations/002_payments.sql >/dev/null; \
-	fi; \
-	if test "$$(sql -Atc "SELECT to_regclass('public.demo_session_id_seq') IS NULL")" = t; then \
-		sql -f db/migrations/003_demo_sessions.sql >/dev/null; \
-	fi; \
-	sql -c "INSERT INTO sessions (id, studio, available, price_kopecks) VALUES (891001, 'krug', 3, 200000) ON CONFLICT (id) DO NOTHING"
+	"$$bin/psql" -X -q -v ON_ERROR_STOP=1 -v local_demo=1 \
+		-v studio="$${DO_OPLATY_STUDIO:-krug}" -v session_id="$${DO_OPLATY_SESSION_ID:-891001}" \
+		-v capacity="$${DO_OPLATY_SESSION_CAPACITY:-3}" -v price="$${DO_OPLATY_PRICE_KOPECKS:-200000}" \
+		-f deploy/initialize.sql >/dev/null
 
 demo: build demo-db
 	@set -eu; umask 077; $(DEMO_DB_ENV); \

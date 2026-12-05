@@ -67,3 +67,18 @@ run: build
 	./build/do-oplaty
 
 -include tools/demo.mk
+
+.PHONY: measure
+measure: build/measure
+	@set -eu; $(WITH_TEST_POSTGRES); \
+	log=build/measure.log; date -u '+run_utc=%Y-%m-%dT%H:%M:%SZ' > "$$log"; \
+	if with_test_postgres db/schema.sql ./build/measure >> "$$log" 2>&1; then \
+		cat "$$log"; \
+	else \
+		cat "$$log" >&2; exit 1; \
+	fi
+
+build/measure: tools/measure.cpp src/orders.cpp src/orders.hpp Makefile
+	@mkdir -p build
+	$(CXX) -std=c++20 -O2 -Wall -Wextra -Wpedantic -Werror $(CPPFLAGS) $(CXXFLAGS) \
+		-Isrc $(WEB_INCLUDES) tools/measure.cpp src/orders.cpp $(LDFLAGS) $(WEB_LIBS) $(LDLIBS) -o "$@"

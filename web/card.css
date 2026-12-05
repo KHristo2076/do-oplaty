@@ -241,3 +241,51 @@ button, .button {
   }
 
 }
+
+.search-card h1 {
+  margin-top: 0;
+}
+
+.search-form {
+  display: grid;
+  gap: 10px;
+}
+
+.search-form label {
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.search-form input[type="text"], .search-form select {
+  width: 100%;
+  min-height: 46px;
+  padding: 10px 12px;
+  border: 1px solid #c6c3b8;
+  border-radius: 5px;
+  color: inherit;
+  background: #fffefa;
+  font: inherit;
+  font-size: 16px;
+}
+
+.search-form.manual {
+  border-top: 1px solid #d6d3c8;
+  margin-top: 25px;
+  padding-top: 19px;
+}
+
+.search-form h2, .search-form p {
+  margin: 0;
+}
+
+.search-form h2 {
+  font-size: 18px;
+  letter-spacing: -.025em;
+}
+
+.search-form p {
+  margin-bottom: 4px;
+  font-size: 14px;
+  line-height: 1.5;
+  color: #555248;
+}

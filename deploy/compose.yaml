@@ -32,10 +32,15 @@ services:
       PGUSER: postgres
       PGPASSWORD: ${DATABASE_ADMIN_PASSWORD:?}
       APP_DB_PASSWORD: ${DATABASE_APP_PASSWORD:?}
+      DO_OPLATY_STUDIO: "${DO_OPLATY_STUDIO:-krug}"
+      DO_OPLATY_SESSION_ID: "${DO_OPLATY_SESSION_ID:-891001}"
+      DO_OPLATY_SESSION_CAPACITY: "${DO_OPLATY_SESSION_CAPACITY:-3}"
+      DO_OPLATY_PRICE_KOPECKS: "${DO_OPLATY_PRICE_KOPECKS:-200000}"
     volumes:
       - socket:/var/run/postgresql:ro
       - ../db:/bundle/db:ro
       - ./bootstrap.sql:/bundle/deploy/bootstrap.sql:ro
+      - ./initialize.sql:/bundle/deploy/initialize.sql:ro
     entrypoint: ["psql", "-X", "-v", "ON_ERROR_STOP=1", "-f", "/bundle/deploy/bootstrap.sql"]
     logging: *logs
   web:
@@ -53,6 +58,9 @@ services:
       PGUSER: do_oplaty_web
       PGPASSWORD: ${DATABASE_APP_PASSWORD:?}
       PGCONNECT_TIMEOUT: 5
+      DO_OPLATY_STUDIO: "${DO_OPLATY_STUDIO:-krug}"
+      DO_OPLATY_SESSION_ID: "${DO_OPLATY_SESSION_ID:-891001}"
+      DO_OPLATY_STUDIO_NAME: "${DO_OPLATY_STUDIO_NAME:-Студия Круг}"
       DO_OPLATY_PORT: ${DO_OPLATY_PORT:-18091}
       DO_OPLATY_PUBLIC_ORIGIN: ${DO_OPLATY_PUBLIC_ORIGIN:?}
       YOOKASSA_SHOP_ID: ${YOOKASSA_SHOP_ID:?}
@@ -63,6 +71,30 @@ services:
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
     logging: *logs
+  caddy:
+    image: caddy:2.11.9-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0
+    network_mode: host
+    restart: unless-stopped
+    depends_on:
+      - web
+    environment:
+      CADDY_ADMIN: unix//config/caddy-admin.sock
+      DEMO_HOST: ${DO_OPLATY_PUBLIC_ORIGIN:?}
+      DEMO_HTTP_PORT: ${DEMO_HTTP_PORT:-80}
+      DEMO_INVITE: ${DEMO_INVITE:?}
+      DEMO_COOKIE: ${DEMO_COOKIE:?}
+      DO_OPLATY_PORT: ${DO_OPLATY_PORT:-18091}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    read_only: true
+    cap_drop: [ALL]
+    cap_add: [NET_BIND_SERVICE]
+    security_opt: ["no-new-privileges:true"]
+    logging: *logs
 volumes:
   data:
   socket:
+  caddy_data:
+  caddy_config:

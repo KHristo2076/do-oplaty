@@ -193,7 +193,7 @@ Confirmation apply(PGconn& db, const Order& key, const Payment& payment, bool cr
 // Serializing on the visitor key puts the session copy, order and lookup key in one
 // transaction. Only the first request allocates seats; concurrent reloads see its order.
 long long issue(PGconn& db, const std::string& studio, const std::string& owner,
-                long long session_id, int party_size, bool isolated) {
+                long long session_id, int party_size, bool isolated, bool available_only) {
     constexpr int demo_capacity = 3;
     if (studio.empty() || owner.empty() || party_size <= 0 || party_size > 1000 ||
         (isolated && party_size > demo_capacity))
@@ -209,7 +209,7 @@ long long issue(PGconn& db, const std::string& studio, const std::string& owner,
     if (PQntuples(prior.get())) {
         const bool same =
             std::stoll(field(*prior, 1)) == session_id && std::stoi(field(*prior, 2)) == party_size;
-        return same ? std::stoll(field(*prior, 0)) : 0;
+        return (available_only || same) ? std::stoll(field(*prior, 0)) : 0;
     }
     std::string session = std::to_string(session_id);
     if (isolated) {
@@ -223,12 +223,14 @@ long long issue(PGconn& db, const std::string& studio, const std::string& owner,
             return 0;
         session = field(*copy, 0);
     }
-    const auto quote =
-        query(db,
-              "INSERT INTO orders(studio,owner_id,session_id,party_size,unit_kopecks) "
-              "SELECT studio,$2,id,$4,price_kopecks FROM sessions WHERE studio=$1 AND id=$3 "
-              "AND (demo_template_id IS NULL OR $5::boolean) RETURNING id",
-              {studio, owner, session, std::to_string(party_size), isolated ? "true" : "false"});
+    const auto quote = query(
+        db,
+        "INSERT INTO orders(studio,owner_id,session_id,party_size,unit_kopecks) "
+        "SELECT studio,$2,id,$4,price_kopecks FROM sessions WHERE studio=$1 AND id=$3 "
+        "AND (demo_template_id IS NULL OR $5::boolean) AND (NOT $6::boolean OR available >= $4) "
+        "FOR SHARE RETURNING id",
+        {studio, owner, session, std::to_string(party_size), isolated ? "true" : "false",
+         available_only ? "true" : "false"});
     if (!PQntuples(quote.get()))
         return 0;
     const std::string id = field(*quote, 0);
@@ -241,12 +243,23 @@ long long issue(PGconn& db, const std::string& studio, const std::string& owner,
 
 long long issue_quote(PGconn& db, const std::string& studio, const std::string& owner,
                       long long session_id, int party_size) {
-    return issue(db, studio, owner, session_id, party_size, false);
+    return issue(db, studio, owner, session_id, party_size, false, false);
 }
 
 long long issue_demo_quote(PGconn& db, const std::string& studio, const std::string& owner,
                            long long template_session_id, int party_size) {
-    return issue(db, studio, owner, template_session_id, party_size, true);
+    return issue(db, studio, owner, template_session_id, party_size, true, false);
+}
+
+long long find_quote(PGconn& db, const std::string& studio, const std::string& owner) {
+    const auto row = query(db, "SELECT order_id FROM demo_quotes WHERE studio=$1 AND owner_id=$2",
+                           {studio, owner});
+    return PQntuples(row.get()) ? std::stoll(field(*row, 0)) : 0;
+}
+
+long long issue_available_quote(PGconn& db, const std::string& studio, const std::string& owner,
+                                long long session_id, int party_size, bool demo) {
+    return issue(db, studio, owner, session_id, party_size, demo, true);
 }
 
 Confirmation order_card(PGconn& db, const std::string& studio, const std::string& owner,

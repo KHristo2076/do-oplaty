@@ -94,6 +94,36 @@ std::string ensure_cookie(const httplib::Request& request, httplib::Response& re
     return value;
 }
 
+bool valid_form(const httplib::Request& req, const std::string& owner, const std::string& csrf) {
+    return !owner.empty() && !csrf.empty() && req.get_param_value_count("csrf") == 1 &&
+           req.get_param_value("csrf") == csrf;
+}
+
+// Accept one short UTF-8 line. Reject malformed sequences, surrogates and control
+// characters before processing a query or displaying a studio name.
+bool valid_line(std::string_view text, std::size_t max_bytes) {
+    if (text.size() > max_bytes || text.find_first_not_of(' ') == text.npos)
+        return false;
+    for (std::size_t i = 0; i < text.size();) {
+        const unsigned char c = text[i++];
+        if (c >= 0x20 && c <= 0x7e)
+            continue;
+        if (c < 0xc2 || c > 0xf4)
+            return false;
+        const std::size_t tail = c < 0xe0 ? 1 : (c < 0xf0 ? 2 : 3);
+        if (text.size() - i < tail)
+            return false;
+        const unsigned char next = text[i];
+        if ((c == 0xc2 && next < 0xa0) || (c == 0xe0 && next < 0xa0) ||
+            (c == 0xed && next >= 0xa0) || (c == 0xf0 && next < 0x90) ||
+            (c == 0xf4 && next >= 0x90))
+            return false;
+        for (std::size_t j = 0; j < tail; ++j)
+            if ((static_cast<unsigned char>(text[i++]) & 0xc0) != 0x80)
+                return false;
+    }
+    return true;
+}
 struct Presentation {
     const char* state;
     const char* seats;
@@ -117,6 +147,19 @@ Presentation describe(Status status) {
     }
 }
 
+std::string participants(int count) {
+    const auto last = count % 10;
+    const auto last_two = count % 100;
+    const char* word = " участников";
+    if (last_two < 11 || last_two > 14) {
+        if (last == 1)
+            word = " участник";
+        else if (last >= 2 && last <= 4)
+            word = " участника";
+    }
+    return std::to_string(count) + word;
+}
+
 std::string rubles(long long kopecks) {
     auto value = std::to_string(kopecks / 100);
     for (int pos = static_cast<int>(value.size()) - 3; pos > 0; pos -= 3)
@@ -134,33 +177,104 @@ std::string form(std::string_view action, std::string_view label, std::string_vi
            std::string(style) + "'>" + std::string(label) + "</button></form>";
 }
 
+std::string escape_html(std::string_view value) {
+    std::string html;
+    for (char c : value) {
+        switch (c) {
+        case '&':
+            html += "&amp;";
+            break;
+        case '<':
+            html += "&lt;";
+            break;
+        case '>':
+            html += "&gt;";
+            break;
+        case '"':
+            html += "&quot;";
+            break;
+        case '\'':
+            html += "&#39;";
+            break;
+        default:
+            html += c;
+        }
+    }
+    return html;
+}
+
 std::string pay_link(const std::string& url) {
     if (!url.starts_with("https://") || url.find_first_of("\r\n\t <>\"'\\") != std::string::npos)
         return {};
-    std::string attr;
-    for (char c : url)
-        attr += c == '&' ? "&amp;" : std::string(1, c);
-    return "<a class='primary button' target='_blank' rel='noopener noreferrer' href='" + attr +
-           "'>Перейти к оплате</a>";
+    return "<a class='primary button' target='_blank' rel='noopener noreferrer' href='" +
+           escape_html(url) + "'>Перейти к оплате</a>";
+}
+
+std::string page_header(const std::string& studio_name, long long id = 0) {
+    std::string html =
+        "<!doctype html><html lang='ru'><head><meta charset='utf-8'>"
+        "<meta name='viewport' content='width=device-width,initial-scale=1'><title>Запись · " +
+        studio_name +
+        "</title>"
+        "<link rel='stylesheet' href='/card.css'></head><body><main><header><span class='brand'>"
+        "<i class='mark' aria-hidden='true'></i>" +
+        studio_name + "</span>";
+    if (id)
+        html += "<span class='number'>Заказ № " + std::to_string(id) + "</span>";
+    return html + "</header>";
+}
+
+std::string search_html(const std::string& csrf, const std::string& flag,
+                        const std::string& studio_name) {
+    std::string html = page_header(studio_name) +
+                       "<section class='card search-card' aria-labelledby='title'><h1 "
+                       "id='title'>Подобрать мастер-класс</h1>";
+    const char* notice = "";
+    if (flag == "clarify")
+        notice = "Сколько человек придёт? Укажите число участников вместе с названием занятия или "
+                 "выберите группу ниже.";
+    else if (flag == "none")
+        notice =
+            "Подходящего занятия по запросу нет. Можно изменить условия или выбрать сеанс ниже.";
+    else if (flag == "full")
+        notice = "Сейчас нет подходящих мест для этой группы.";
+    else if (flag == "manual")
+        notice = "Поиск временно недоступен. Выберите занятие вручную.";
+    else if (flag == "input")
+        notice = "Введите короткий запрос в одну строку.";
+    if (*notice)
+        html += "<p class='notice' role='status'>" + std::string(notice) + "</p>";
+    const std::string token = "<input type='hidden' name='csrf' value='" + csrf + "'>";
+    html +=
+        "<form method='post' action='/search' class='search-form'>" + token +
+        "<label for='query'>Какое занятие ищете и сколько вас?</label>"
+        "<input type='text' id='query' name='query' maxlength='240' required autocomplete='off' "
+        "placeholder='Хочу на керамику втроём'><button class='primary'>Найти "
+        "занятие</button></form>"
+        "<form method='post' action='/choose' class='search-form manual'>" +
+        token +
+        "<h2>Выбрать вручную</h2><p>Керамика для семьи · 5 декабря, 17:00 МСК</p>"
+        "<label for='party'>Число участников</label><select id='party' name='party_size' required>"
+        "<option value='' disabled selected>Выберите количество</option><option value='1'>1 "
+        "участник</option>"
+        "<option value='2'>2 участника</option><option value='3'>3 участника</option></select>"
+        "<button class='secondary'>Посмотреть "
+        "стоимость</button></form></section></main></body></html>";
+    return html;
 }
 
 std::string card_html(const Confirmation& card, long long id, const std::string& csrf,
-                      const std::string& notice, bool public_demo) {
+                      const std::string& notice, bool public_demo, const std::string& studio_name) {
     const auto [state, seats] = describe(card.status);
     std::string html =
-        "<!doctype html><html lang='ru'><head><meta charset='utf-8'>"
-        "<meta name='viewport' content='width=device-width,initial-scale=1'><title>Запись · Студия "
-        "Круг</title>"
-        "<link rel='stylesheet' href='/card.css'></head><body><main><header><span class='brand'>"
-        "<i class='mark' aria-hidden='true'></i>Студия Круг</span><span class='number'>Заказ № ";
-    html += std::to_string(id) + "</span></header><section aria-labelledby='title' class='card";
+        page_header(studio_name, id) + "<section aria-labelledby='title' class='card";
     if (card.status == Status::succeeded)
         html += " paid";
     html += "'><div class='state'><strong>" + std::string(state) + "</strong><span class='seats'>" +
             seats +
             "</span></div><h1 id='title'>Керамика для семьи</h1><dl><div><dt>Дата и время</dt>"
             "<dd>5 декабря, 17:00 МСК</dd></div><div><dt>Участники</dt><dd>" +
-            std::to_string(card.party_size) + " участника</dd></div><div><dt>" +
+            participants(card.party_size) + "</dd></div><div><dt>" +
             (card.status == Status::succeeded ? "Оплачено" : "За всех") +
             "</dt><dd class='amount'>" + rubles(card.total_kopecks) + "</dd></div></dl>";
     if (card.status == Status::pending)
@@ -214,11 +328,21 @@ const char* notice_for(const std::string& flag) {
 
 void configure_web(httplib::Server& server, std::string shop,
                    std::function<Payment(long long amount_kopecks, long long order_id)> create,
-                   std::function<Payment(const std::string&)> get, std::string public_origin) {
+                   std::function<Payment(const std::string&)> get, std::string public_origin,
+                   Interpret interpret, StudioSettings studio) {
+    constexpr std::string_view slug_chars = "abcdefghijklmnopqrstuvwxyz0123456789_-";
+    if (studio.session_id <= 0 || !valid_line(studio.name, 128) || studio.id.empty() ||
+        studio.id.size() > 64 || studio.id.front() == '_' || studio.id.front() == '-' ||
+        studio.id.find_first_not_of(slug_chars) != std::string::npos)
+        throw std::invalid_argument("Invalid studio configuration");
+    const std::string studio_name = escape_html(studio.name);
     const auto origin = trusted_origin(std::move(public_origin));
     const bool public_demo = !origin.empty();
-    const std::string owner_cookie = public_demo ? "__Host-do_oplaty_owner" : "do_oplaty_owner";
-    const std::string csrf_cookie = public_demo ? "__Host-do_oplaty_csrf" : "do_oplaty_csrf";
+    const std::string suffix = studio.id == StudioSettings{}.id ? "" : "_" + studio.id;
+    const std::string owner_cookie =
+        (public_demo ? "__Host-do_oplaty_owner" : "do_oplaty_owner") + suffix;
+    const std::string csrf_cookie =
+        (public_demo ? "__Host-do_oplaty_csrf" : "do_oplaty_csrf") + suffix;
     server.new_task_queue = [] { return new httplib::ThreadPool(4, 4, 16); };
     server.set_payload_max_length(4096);
     server.set_read_timeout(5);
@@ -251,31 +375,82 @@ void configure_web(httplib::Server& server, std::string shop,
     server.Get("/card.css", [](const auto&, auto& res) {
         res.set_file_content("web/card.css", "text/css; charset=utf-8");
     });
-    server.Get("/", [shop, public_demo, owner_cookie, csrf_cookie](const httplib::Request& req,
-                                                                   httplib::Response& res) {
+    server.Get("/", [shop, studio, studio_name, public_demo, owner_cookie, csrf_cookie,
+                     search_enabled = bool(interpret)](const httplib::Request& req,
+                                                       httplib::Response& res) {
         const auto owner = ensure_cookie(req, res, owner_cookie, public_demo);
         const auto csrf = ensure_cookie(req, res, csrf_cookie, public_demo);
         auto db = connect();
-        const auto quote = public_demo ? issue_demo_quote : issue_quote;
-        const auto id = quote(*db, web_studio, owner, web_session_id, 3);
+        auto id = find_quote(*db, studio.id, owner);
+        if (!id && search_enabled)
+            return res.set_content(search_html(csrf, req.get_param_value("search"), studio_name),
+                                   "text/html; charset=utf-8");
+        if (!id) {
+            const auto quote = public_demo ? issue_demo_quote : issue_quote;
+            id = quote(*db, studio.id, owner, studio.session_id, 3);
+        }
         if (!id)
             return message(res, 404, "Сеанс недоступен.");
-        const auto card = order_card(*db, web_studio, owner, id, shop);
+        const auto card = order_card(*db, studio.id, owner, id, shop);
         if (card.status == Status::not_found)
             return message(res, 404, "Заказ не найден.");
         const auto flag = req.get_param_value("notice");
         const bool show_notice =
             (card.status == Status::quoted && (flag == "full" || flag == "price")) ||
             (card.status == Status::pending && flag == "checked");
-        res.set_content(card_html(card, id, csrf, show_notice ? notice_for(flag) : "", public_demo),
+        res.set_content(card_html(card, id, csrf, show_notice ? notice_for(flag) : "", public_demo,
+                                  studio_name),
                         "text/html; charset=utf-8");
     });
-    const auto submit = [shop, create, get, owner_cookie, csrf_cookie](const httplib::Request& req,
-                                                                       httplib::Response& res) {
+    if (interpret) {
+        auto choose = [studio, public_demo, owner_cookie, csrf_cookie,
+                       interpret = std::move(interpret)](const httplib::Request& req,
+                                                         httplib::Response& res) {
+            const auto owner = cookie(req, owner_cookie);
+            if (!valid_form(req, owner, cookie(req, csrf_cookie)))
+                return message(res, 403, "Обновите страницу и повторите запрос.");
+            {
+                auto db = connect();
+                if (find_quote(*db, studio.id, owner))
+                    return res.set_redirect("/", 303);
+            }
+            int party = 0;
+            if (req.path == "/choose") {
+                const auto raw = req.get_param_value("party_size");
+                if (req.get_param_value_count("party_size") != 1 || raw.size() != 1 ||
+                    raw[0] < '1' || raw[0] > '3')
+                    return message(res, 400, "Выберите от одного до трёх участников.");
+                party = raw[0] - '0';
+            } else {
+                const auto query = req.get_param_value("query");
+                if (req.get_param_value_count("query") != 1 || !valid_line(query, 480))
+                    return res.set_redirect("/?search=input", 303);
+                try {
+                    const auto selection = interpret(query);
+                    if (selection.action == Selection::Action::clarify)
+                        return res.set_redirect("/?search=clarify", 303);
+                    if (selection.action != Selection::Action::search)
+                        return res.set_redirect("/?search=none", 303);
+                    party = selection.party_size;
+                } catch (const std::exception&) {
+                    return res.set_redirect("/?search=manual", 303);
+                }
+            }
+            if (party < 1)
+                return res.set_redirect("/?search=none", 303);
+            auto db = connect();
+            const auto id =
+                issue_available_quote(*db, studio.id, owner, studio.session_id, party, public_demo);
+            res.set_redirect(id ? "/" : "/?search=full", 303);
+        };
+        server.Post("/search", choose);
+        server.Post("/choose", choose);
+    }
+    const auto submit = [shop, studio, create, get, owner_cookie,
+                         csrf_cookie](const httplib::Request& req, httplib::Response& res) {
         const auto owner = cookie(req, owner_cookie);
         const auto csrf = cookie(req, csrf_cookie);
-        if (owner.empty() || csrf.empty() || req.get_param_value_count("csrf") != 1 ||
-            req.get_param_value("csrf") != csrf || req.get_param_value_count("order_id") != 1)
+        if (!valid_form(req, owner, csrf) || req.get_param_value_count("order_id") != 1)
             return message(res, 403, "Обновите карточку и повторите действие.");
         const auto raw = req.get_param_value("order_id");
         long long id = 0;
@@ -287,8 +462,8 @@ void configure_web(httplib::Server& server, std::string shop,
         const auto create_for_order = [&create, id](long long amount) {
             return create(amount, id);
         };
-        const auto result = check ? check_payment(*db, web_studio, owner, id, shop, get)
-                                  : confirm(*db, web_studio, owner, id, shop, create_for_order);
+        const auto result = check ? check_payment(*db, studio.id, owner, id, shop, get)
+                                  : confirm(*db, studio.id, owner, id, shop, create_for_order);
         if (result.status == Status::not_found)
             return message(res, 404, "Заказ не найден.");
         std::string path = "/";

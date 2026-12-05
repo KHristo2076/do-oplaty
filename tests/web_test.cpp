@@ -60,19 +60,26 @@ struct Browser {
     httplib::Params form() const { return {{"csrf", csrf}, {"order_id", id}}; }
 };
 
-Browser open(httplib::Client& client, bool public_demo = false) {
+Browser open(httplib::Client& client, bool public_demo = false, bool search_page = false) {
     const auto response = client.Get("/");
     require(response && response->status == 200 &&
-                response->body.find("Керамика для семьи") != std::string::npos &&
-                response->body.find("6 000 ₽") != std::string::npos,
-            "open quoted order");
+                response->body.find("Керамика для семьи") != std::string::npos,
+            "open studio page");
+    if (search_page)
+        require(response->body.find("Хочу на керамику втроём") != std::string::npos &&
+                    response->body.find("action='/choose'") != std::string::npos &&
+                    response->body.find("order_id") == std::string::npos,
+                "first visit offers both search and manual choice");
+    else
+        require(response->body.find("6 000 ₽") != std::string::npos, "quoted price");
     require(response->get_header_value("Referrer-Policy") == "same-origin",
             "browser can send own origin on form submission");
-    if (public_demo)
+    if (public_demo && !search_page)
         require(response->body.find("Тестовый магазин ЮKassa") != std::string::npos &&
                     response->body.find("реквизиты тестовой карты") != std::string::npos,
                 "public checkout identifies its test store before confirmation");
-    Browser browser{"", hidden(response->body, "csrf"), hidden(response->body, "order_id")};
+    Browser browser{"", hidden(response->body, "csrf"),
+                    search_page ? "" : hidden(response->body, "order_id")};
     for (const auto& [key, value] : response->headers) {
         if (key != "Set-Cookie")
             continue;
@@ -87,6 +94,73 @@ Browser open(httplib::Client& client, bool public_demo = false) {
                 "browser ownership cookie attributes");
     }
     return browser;
+}
+
+void test_second_studio(const Browser& original) {
+    constexpr auto origin = "https://jury.example.test";
+    constexpr auto shop = "second-test-shop";
+    LocalServer app;
+    std::atomic<int> creates = 0;
+    booking::configure_web(
+        app.server, shop,
+        [&](long long amount, long long id) {
+            require(amount == 69134, "second studio's two seats are priced by its session");
+            ++creates;
+            return booking::Payment{"second-" + std::to_string(id),
+                                    "https://example.invalid/second",
+                                    "pending",
+                                    amount,
+                                    "RUB",
+                                    shop};
+        },
+        [&](const std::string& id) {
+            return booking::Payment{id, {}, "succeeded", 69134, "RUB", shop};
+        },
+        origin, booking::interpret_local, {"glina-2", 891002, "Студия <Глина> & Свет"});
+    const int port = app.server.bind_to_any_port("127.0.0.1");
+    require(port > 0, "bind second studio");
+    app.worker = std::thread([&] { app.server.listen_after_bind(); });
+    app.server.wait_until_ready();
+    httplib::Client client("127.0.0.1", port);
+    client.set_default_headers({{"Host", "jury.example.test"}, {"Cookie", original.cookies}});
+    auto visitor = open(client, true, true);
+    require(visitor.cookies.find("__Host-do_oplaty_owner_glina-2=") != std::string::npos &&
+                visitor.cookies.find("__Host-do_oplaty_csrf_glina-2=") != std::string::npos,
+            "second studio has its own cookie namespace");
+    client.set_default_headers({{"Host", "jury.example.test"}});
+    visitor.cookies += "; " + original.cookies;
+    const auto headers = visitor.headers(origin);
+    const auto page = [&] {
+        auto result = client.Get("/", headers);
+        require(result && result->status == 200 &&
+                    result->body.find("Студия &lt;Глина&gt; &amp; Свет") != std::string::npos &&
+                    result->body.find("Студия Круг") == std::string::npos,
+                "second studio name is safely rendered in each state");
+        return result->body;
+    };
+    require(page().find("action='/search'") != std::string::npos,
+            "foreign cookies do not open the original order");
+    auto invalid = client.Post("/check", headers,
+                               httplib::Params{{"order_id", original.id}, {"csrf", visitor.csrf}});
+    require(invalid && invalid->status == 404,
+            "second studio cannot retrieve the original payment");
+    auto search =
+        client.Post("/search", headers,
+                    httplib::Params{{"csrf", visitor.csrf}, {"query", "Хочу на керамику вдвоём"}});
+    require(search && search->status == 303, "find second studio's session");
+    const auto card = page();
+    visitor.id = hidden(card, "order_id");
+    require(visitor.id != original.id && card.find("691,34 ₽") != std::string::npos &&
+                card.find("2 участника") != std::string::npos && creates == 0,
+            "second studio displays its own quote");
+    auto confirm = client.Post("/confirm", headers, visitor.form());
+    require(confirm && confirm->status == 303 &&
+                page().find("Ожидаем оплату") != std::string::npos && creates == 1,
+            "second studio payment");
+    auto check = client.Post("/check", headers, visitor.form());
+    require(check && check->status == 303 &&
+                page().find("Запись подтверждена") != std::string::npos,
+            "second studio booking");
 }
 
 // Emulate the approved TLS proxy over loopback and complete two independent
@@ -142,6 +216,97 @@ void test_public_routes() {
                 "independent completed order");
     }
     require(creates == 2, "one provider creation per browser");
+    test_second_studio(first);
+}
+
+void test_search_routes() {
+    constexpr auto shop = "search-fixture";
+    constexpr auto origin = "https://find.example.test";
+    LocalServer app;
+    std::atomic<int> queries = 0, creates = 0;
+    booking::configure_web(
+        app.server, shop,
+        [&](long long amount, long long id) {
+            ++creates;
+            return booking::Payment{"search-" + std::to_string(id),
+                                    "https://example.invalid/checkout",
+                                    "pending",
+                                    amount,
+                                    "RUB",
+                                    shop};
+        },
+        [&](const std::string& id) {
+            return booking::Payment{id, {}, "succeeded", 600000, "RUB", shop};
+        },
+        origin,
+        [&](const std::string& query) {
+            ++queries;
+            if (query == "Сбой")
+                throw std::runtime_error("fixture");
+            return booking::interpret_local(query);
+        });
+    const int port = app.server.bind_to_any_port("127.0.0.1");
+    require(port > 0, "bind search fixture");
+    app.worker = std::thread([&] { app.server.listen_after_bind(); });
+    app.server.wait_until_ready();
+    httplib::Client client("127.0.0.1", port);
+    client.set_default_headers({{"Host", "find.example.test"}});
+    auto visitor = open(client, true, true);
+    const auto headers = visitor.headers(origin);
+    const auto search = [&](const std::string& text) {
+        auto res = client.Post("/search", headers,
+                               httplib::Params{{"csrf", visitor.csrf}, {"query", text}});
+        require(res && res->status == 303, "search redirects without input in URL");
+        return res->get_header_value("Location");
+    };
+    auto csrf = client.Post("/search", headers,
+                            httplib::Params{{"csrf", "bad"}, {"query", "керамика втроём"}});
+    require(csrf && csrf->status == 403, "search requires CSRF token");
+    for (const std::string& q :
+         {std::string(481, 'x'), std::string("a\nb"), std::string(1, char(0xff))})
+        require(search(q) == "/?search=input", "invalid query is rejected");
+    require(queries == 0 && creates == 0, "invalid requests have no side effects");
+    require(search("Хочу на керамику") == "/?search=clarify", "ask for group size");
+    require(search("Хочу на керамику вчетвером") == "/?search=full",
+            "catalog checks actual capacity");
+    require(search("Сбой") == "/?search=manual", "failed search keeps manual choice");
+    auto manual_page = client.Get("/?search=manual", headers);
+    require(manual_page && manual_page->body.find("Выберите занятие вручную") != std::string::npos,
+            "manual fallback visible");
+    require(search("Хочу на керамику втроём") == "/", "matching quote");
+    auto quote = client.Get("/", headers);
+    require(quote && quote->body.find("6 000 ₽") != std::string::npos &&
+                quote->body.find("3 участника") != std::string::npos && creates == 0,
+            "only quote created");
+    visitor.id = hidden(quote->body, "order_id");
+    const auto count = queries.load();
+    auto confirm = client.Post("/confirm", headers, visitor.form());
+    require(confirm && confirm->status == 303 && creates == 1, "explicit consent creates payment");
+    require(search("Сбой") == "/" && queries == count,
+            "existing order bypasses repeated interpretation");
+    auto pending = client.Get("/", headers);
+    require(pending && pending->body.find("Ожидаем оплату") != std::string::npos &&
+                hidden(pending->body, "order_id") == visitor.id,
+            "return to pending order");
+    auto check = client.Post("/check", headers, visitor.form());
+    auto paid = client.Get("/", headers);
+    require(check && check->status == 303 && paid &&
+                paid->body.find("Запись подтверждена") != std::string::npos,
+            "return to paid order");
+    const auto other = open(client, true, true);
+    auto choose = [&](const std::string& size) {
+        return client.Post("/choose", other.headers(origin),
+                           httplib::Params{{"party_size", size}, {"csrf", other.csrf}});
+    };
+    auto out_of_range = choose("4");
+    require(out_of_range && out_of_range->status == 400, "manual group range");
+    auto single = choose("1");
+    auto one = client.Get("/", other.headers(origin));
+    require(single && single->status == 303 && one &&
+                one->body.find("2 000 ₽") != std::string::npos &&
+                one->body.find("1 участник</dd>") != std::string::npos && creates == 1 &&
+                queries == count,
+            "manual selection is priced from the catalog without payment or interpretation");
 }
 } // namespace
 
@@ -156,13 +321,16 @@ void test_web() {
           "https://user@jury.example.test", "https://jury.example.test:99999"})
         expect_startup_failure({"YOOKASSA_MCP_TOKEN=fixture", "YOOKASSA_SHOP_ID=fixture",
                                 "DO_OPLATY_PUBLIC_ORIGIN=" + std::string(invalid)});
+    for (const auto* invalid : {"DO_OPLATY_SESSION_ID=0", "DO_OPLATY_SESSION_ID=xx",
+                                "DO_OPLATY_STUDIO=invalid/slug", "DO_OPLATY_STUDIO_NAME= "})
+        expect_startup_failure({"YOOKASSA_MCP_TOKEN=fixture", "YOOKASSA_SHOP_ID=fixture", invalid});
     std::unique_ptr<PGconn, decltype(&PQfinish)> db(PQconnectdb(""), PQfinish);
     require(db && PQstatus(db.get()) == CONNECTION_OK &&
                 std::string_view(PQhost(db.get())).starts_with("/tmp/do-oplaty-pg."),
             "route tests require temporary database");
     std::unique_ptr<PGresult, decltype(&PQclear)> seed(
         PQexec(db.get(), "INSERT INTO sessions (id,studio,available,price_kopecks) "
-                         "VALUES(891001,'krug',3,200000)"),
+                         "VALUES(891001,'krug',3,200000),(891002,'glina-2',3,34567)"),
         PQclear);
     require(seed && PQresultStatus(seed.get()) == PGRES_COMMAND_OK, "seed web session");
     std::atomic<int> creates = 0, checks = 0;
@@ -256,4 +424,5 @@ void test_web() {
                 body("/", other.headers(origin)) == unknown && creates == 2 && checks == 2,
             "an unknown payment keeps reserved seats and offers a read-only refresh");
     test_public_routes();
+    test_search_routes();
 }

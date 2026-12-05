@@ -1,3 +1,7 @@
+{
+	http_port {$DEMO_HTTP_PORT:80}
+}
+
 {$DEMO_HOST} {
 	header X-Robots-Tag "noindex, nofollow"
 	header Referrer-Policy "same-origin"
@@ -7,9 +11,9 @@
 		header Set-Cookie "__Host-do_oplaty_demo={$DEMO_COOKIE}; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=172800"
 		redir * / 303
 	}
-	@jury header_regexp Cookie "(^|;[ ]*)__Host-do_oplaty_demo={$DEMO_COOKIE}(;|$)"
+	@jury expression `{http.request.cookie.__Host-do_oplaty_demo} != "" && {http.request.cookie.__Host-do_oplaty_demo} == {env.DEMO_COOKIE}`
 	handle @jury {
-		reverse_proxy 127.0.0.1:18091
+		reverse_proxy 127.0.0.1:{$DO_OPLATY_PORT:18091}
 	}
 	handle /robots.txt {
 		respond "User-agent: *\nDisallow: /"
