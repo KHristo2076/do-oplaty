@@ -7,7 +7,7 @@
 namespace booking {
 
 struct Selection {
-    enum class Action { search, clarify, unavailable };
+    enum class Action { search, clarify, unavailable, no_session };
     Action action;
     int party_size = 0;
 };

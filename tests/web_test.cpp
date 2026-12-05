@@ -506,7 +506,8 @@ void test_limited_search_routes() {
     constexpr auto origin = "https://book.example.test";
     constexpr auto shop = "search-limit-fixture";
     const std::string natural =
-        "Можно ли 5 декабря в 17:00 заняться лепкой всей семьёй из трёх человек?";
+        "Хотим втроём полепить из глины 5 декабря в 17:00";
+    const std::string missing_session = "Хотим втроём полепить из глины 23 декабря в 17:00";
     const std::string unsupported =
         "Хотим всей сеьей из 10 человек по прыгать с паращутом 5 декабря в 13:00";
     require(booking::interpret_local(natural).action != Action::search,
@@ -532,6 +533,8 @@ void test_limited_search_routes() {
             ++interpreted;
             if (query == natural)
                 return {Action::search, 3};
+            if (query == missing_session)
+                return {Action::no_session};
             if (query == "Хочу на керамику вдвоём")
                 return {Action::clarify};
             if (query == "Хочу на керамику втроём" || query == unsupported)
@@ -580,7 +583,11 @@ void test_limited_search_routes() {
                 std::string::npos &&
             missed.find("value='" + unsupported + "'") != std::string::npos,
         "unsupported family request shows the catalog limits and keeps the exact wording");
-    for (int request = 4; request < 12; ++request)
+    const auto absent = search(capped, missing_session, 422);
+    require(absent.find("Сеанса на указанную дату или время нет") != std::string::npos &&
+                absent.find("value='" + missing_session + "'") != std::string::npos && created == 1,
+            "missing date is explained without creating another payment");
+    for (int request = 5; request < 12; ++request)
         search(capped, "Хочу на керамику вдвоём", 422);
     require(search(capped, "Незнакомая фраза", 503).find("Сервис поиска временно недоступен") !=
                     std::string::npos &&

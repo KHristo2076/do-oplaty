@@ -82,9 +82,23 @@ void test_search_gateway() {
     expect(choose(decision("search", "ceramics", "8", "\"2026-12-05\"", "\"17:00\"")).party_size ==
            8);
     expect(choose(decision("search", "ceramics", "1", "\"2026-12-06\"")).action ==
-           Action::unavailable);
+           Action::no_session);
     expect(choose(decision("search", "ceramics", "1", "null", "\"18:00\"")).action ==
-           Action::unavailable);
+           Action::no_session);
+    response = envelope(decision("search", "ceramics", "3", R"("12-05")", R"("17:00")"));
+    const auto december = lookup("Хотим втроём полепить из глины 5 декабря в 17:00");
+    expect(december.action == Action::search && december.party_size == 3);
+    response = envelope(decision("search", "ceramics", "3", R"("12-23")", R"("17:00")"));
+    expect(lookup("Хотим втроём полепить из глины 23 декабря в 17:00").action ==
+           Action::no_session);
+    expect(choose(decision("search", "ceramics", "3", R"("12-05")", R"("16:00")")).action ==
+           Action::no_session);
+    expect(choose(decision("search", "ceramics", "3", R"("2027-12-05")", R"("17:00")")).action ==
+           Action::no_session);
+    expect(choose(decision("search", "ceramics", "3", R"("12-05")", R"("17:00")", "true")).action ==
+           Action::clarify);
+    expect_failure(
+        [&] { choose(decision("search", "ceramics", "3", R"("02-30")", R"("17:00")")); });
     expect(choose(decision("unavailable", "other")).action == Action::unavailable);
     expect(choose(decision("search", "other")).action == Action::unavailable);
     response = envelope(decision("clarify", "other", "10", "null", "\"13:00\"", "true"));
@@ -99,7 +113,7 @@ void test_search_gateway() {
     expect(choose(decision("unavailable", "ceramics", "10")).party_size == 10);
     expect(choose(decision("search", "ceramics", "1000")).party_size == 1000);
     expect(choose(decision("search", "ceramics", "10", "null", "\"13:00\"")).action ==
-           Action::unavailable);
+           Action::no_session);
     expect(choose(decision("clarify")).action == Action::clarify);
     expect(choose(decision("search", "ceramics", "null")).action == Action::clarify);
     expect(choose(decision("search", "unspecified")).action == Action::clarify);

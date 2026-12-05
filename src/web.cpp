@@ -253,6 +253,8 @@ std::string search_html(const std::string& csrf, const std::string& flag,
     else if (flag == "none")
         notice =
             "В каталоге нет такого занятия или сеанса. В демо доступна керамика на 1–3 человек.";
+    else if (flag == "no-session")
+        notice = "Сеанса на указанную дату или время нет. В расписании демо — 5 декабря в 17:00 МСК.";
     else if (flag == "full")
         notice = "На этот сеанс недостаточно свободных мест для вашей группы.";
     else if (flag == "quota")
@@ -556,6 +558,8 @@ void configure_web(httplib::Server& server, std::string shop,
                 }
                 if (selection->action == Selection::Action::clarify)
                     return report(422, "clarify", query);
+                if (selection->action == Selection::Action::no_session)
+                    return report(422, "no-session", query);
                 if (selection->action != Selection::Action::search)
                     return report(422, "none", query);
                 party = selection->party_size;
