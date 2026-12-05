@@ -190,26 +190,35 @@ Confirmation apply(PGconn& db, const Order& key, const Payment& payment, bool cr
     transaction.commit();
     return result;
 }
+void lock_visitor(PGconn& db, const std::string& studio, const std::string& owner) {
+    query(db, "SELECT pg_advisory_xact_lock(hashtext($1),hashtext($2))", {studio, owner});
+}
+
 // Serializing on the visitor key puts the session copy, order and lookup key in one
-// transaction. Only the first request allocates seats; concurrent reloads see its order.
+// transaction. Reloads reuse the selected order; a demo replacement must name that order.
 long long issue(PGconn& db, const std::string& studio, const std::string& owner,
-                long long session_id, int party_size, bool isolated, bool available_only) {
+                long long session_id, int party_size, bool isolated, bool available_only,
+                long long replace_current = 0) {
     constexpr int demo_capacity = 3;
-    if (studio.empty() || owner.empty() || party_size <= 0 || party_size > 1000 ||
-        (isolated && party_size > demo_capacity))
+    if (studio.empty() || owner.empty() || (!isolated && replace_current != 0))
         return 0;
     Transaction transaction(db);
-    query(db, "SELECT pg_advisory_xact_lock(hashtext($1),hashtext($2))", {studio, owner});
+    lock_visitor(db, studio, owner);
     const auto prior =
         query(db,
               "SELECT o.id, COALESCE(s.demo_template_id, s.id), o.party_size FROM demo_quotes d "
-              "JOIN orders o ON d.order_id=o.id JOIN sessions s ON s.id=o.session_id "
-              "WHERE d.studio=$1 AND d.owner_id=$2",
+              "JOIN orders o ON d.order_id=o.id AND d.studio=o.studio AND d.owner_id=o.owner_id "
+              "JOIN sessions s ON s.id=o.session_id WHERE d.studio=$1 AND d.owner_id=$2",
               {studio, owner});
-    if (PQntuples(prior.get())) {
+    const long long current_id = PQntuples(prior.get()) ? std::stoll(field(*prior, 0)) : 0;
+    if (replace_current != 0 && current_id != replace_current)
+        return current_id;
+    if (party_size <= 0 || party_size > 1000 || (isolated && party_size > demo_capacity))
+        return 0;
+    if (current_id != 0 && replace_current == 0) {
         const bool same =
             std::stoll(field(*prior, 1)) == session_id && std::stoi(field(*prior, 2)) == party_size;
-        return (available_only || same) ? std::stoll(field(*prior, 0)) : 0;
+        return (available_only || same) ? current_id : 0;
     }
     std::string session = std::to_string(session_id);
     if (isolated) {
@@ -234,6 +243,14 @@ long long issue(PGconn& db, const std::string& studio, const std::string& owner,
     if (!PQntuples(quote.get()))
         return 0;
     const std::string id = field(*quote, 0);
+    if (replace_current != 0) {
+        const auto detached = query(db,
+                                    "DELETE FROM demo_quotes WHERE studio=$1 AND owner_id=$2 AND "
+                                    "order_id=$3 RETURNING order_id",
+                                    {studio, owner, std::to_string(replace_current)});
+        if (!PQntuples(detached.get()))
+            return 0;
+    }
     query(db, "INSERT INTO demo_quotes(studio,owner_id,order_id) VALUES($1,$2,$3)",
           {studio, owner, id});
     transaction.commit();
@@ -257,9 +274,26 @@ long long find_quote(PGconn& db, const std::string& studio, const std::string& o
     return PQntuples(row.get()) ? std::stoll(field(*row, 0)) : 0;
 }
 
+bool release_completed_quote(PGconn& db, const std::string& studio, const std::string& owner,
+                             long long order_id, const std::string& shop) {
+    Transaction transaction(db);
+    lock_visitor(db, studio, owner);
+    const auto released = query(db, R"SQL(
+        DELETE FROM demo_quotes d USING orders o, payment_attempts a
+        WHERE d.studio=$1 AND d.owner_id=$2 AND d.order_id=$3
+          AND o.id=d.order_id AND o.studio=d.studio AND o.owner_id=d.owner_id
+          AND a.order_id=o.id AND a.shop_id=$4 AND a.state IN ('succeeded','canceled')
+        RETURNING d.order_id
+    )SQL",
+                                {studio, owner, std::to_string(order_id), shop});
+    transaction.commit();
+    return PQntuples(released.get()) == 1;
+}
+
 long long issue_available_quote(PGconn& db, const std::string& studio, const std::string& owner,
-                                long long session_id, int party_size, bool demo) {
-    return issue(db, studio, owner, session_id, party_size, demo, true);
+                                long long session_id, int party_size, bool demo,
+                                long long replace_current) {
+    return issue(db, studio, owner, session_id, party_size, demo, true, replace_current);
 }
 
 bool allow_search(PGconn& db, const std::string& studio, const std::string& owner) {

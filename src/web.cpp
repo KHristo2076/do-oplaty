@@ -211,6 +211,19 @@ std::string pay_link(const std::string& url) {
            escape_html(url) + "'>Перейти к оплате</a>";
 }
 
+long long read_id(const httplib::Request& req, const std::string& field) {
+    if (req.get_param_value_count(field) != 1)
+        return 0;
+    const auto raw = req.get_param_value(field);
+    long long id = 0;
+    const auto [end, ec] = std::from_chars(raw.data(), raw.data() + raw.size(), id);
+    return ec == std::errc{} && end == raw.data() + raw.size() && id > 0 ? id : 0;
+}
+
+std::string order_url(long long id) { return "/order?order_id=" + std::to_string(id); }
+
+bool completed(Status status) { return status == Status::succeeded || status == Status::canceled; }
+
 std::string page_header(const std::string& studio_name, long long id = 0) {
     std::string html =
         "<!doctype html><html lang='ru'><head><meta charset='utf-8'>"
@@ -221,12 +234,14 @@ std::string page_header(const std::string& studio_name, long long id = 0) {
         "<i class='mark' aria-hidden='true'></i>" +
         studio_name + "</span>";
     if (id)
-        html += "<span class='number'>Заказ № " + std::to_string(id) + "</span>";
+        html +=
+            "<a class='number' href='" + order_url(id) + "'>Заказ № " + std::to_string(id) + "</a>";
     return html + "</header>";
 }
 
 std::string search_html(const std::string& csrf, const std::string& flag,
-                        const std::string& studio_name) {
+                        const std::string& studio_name, long long previous,
+                        std::optional<long long> replace_current = {}) {
     std::string html = page_header(studio_name) +
                        "<section class='card search-card' aria-labelledby='title'><h1 "
                        "id='title'>Подобрать мастер-класс</h1>";
@@ -241,29 +256,49 @@ std::string search_html(const std::string& csrf, const std::string& flag,
         notice = "Сейчас нет подходящих мест для этой группы.";
     else if (flag == "manual")
         notice = "Поиск временно недоступен. Выберите занятие вручную.";
+    else if (flag == "group")
+        notice = "Выберите от одного до трёх участников.";
     else if (flag == "input")
         notice = "Введите короткий запрос в одну строку.";
     if (*notice)
         html += "<p class='notice' role='status'>" + std::string(notice) + "</p>";
-    const std::string token = "<input type='hidden' name='csrf' value='" + csrf + "'>";
+    std::string token = "<input type='hidden' name='csrf' value='" + csrf + "'>";
+    if (replace_current)
+        token += "<input type='hidden' name='replace_current' value='" +
+                 std::to_string(*replace_current) + "'>";
+    else if (previous)
+        token += "<input type='hidden' name='previous' value='" + std::to_string(previous) + "'>";
+    html += "<form method='post' action='/search' class='search-form'>" + token +
+            "<label for='query'>Укажите занятие, дату и число участников.</label>"
+            "<input type='text' id='query' name='query' maxlength='240' required "
+            "autocomplete='off' aria-describedby='query-hint'";
+    if (!replace_current)
+        html += " placeholder='Хочу на керамику втроём'";
+    html += "><p id='query-hint'>Контактные данные не нужны.</p><button class='primary'>Найти "
+            "занятие</button></form>";
+    if (replace_current) {
+        const bool expand = flag == "clarify" || flag == "manual" || flag == "group";
+        html += std::string("<details class='manual-choice'") + (expand ? " open" : "") +
+                "><summary>Выбрать вручную</summary><form method='post' action='/choose' "
+                "class='search-form'>";
+    } else {
+        html += "<form method='post' action='/choose' class='search-form manual'><h2>Выбрать "
+                "вручную</h2>";
+    }
     html +=
-        "<form method='post' action='/search' class='search-form'>" + token +
-        "<label for='query'>Укажите занятие, дату и число участников.</label>"
-        "<input type='text' id='query' name='query' maxlength='240' required autocomplete='off' "
-        "aria-describedby='query-hint' "
-        "placeholder='Хочу на керамику втроём'><p id='query-hint'>Контактные данные не "
-        "нужны.</p><button class='primary'>Найти "
-        "занятие</button></form>"
-        "<form method='post' action='/choose' class='search-form manual'>" +
         token +
-        "<h2>Выбрать вручную</h2><p>Керамика для семьи · 5 декабря, 17:00 МСК</p>"
+        "<p>Керамика для семьи · 5 декабря, 17:00 МСК</p>"
         "<label for='party'>Число участников</label><select id='party' name='party_size' required>"
         "<option value='' disabled selected>Выберите количество</option><option value='1'>1 "
         "участник</option>"
         "<option value='2'>2 участника</option><option value='3'>3 участника</option></select>"
-        "<button class='secondary'>Посмотреть "
-        "стоимость</button></form></section></main></body></html>";
-    return html;
+        "<button class='secondary'>Посмотреть стоимость</button></form>";
+    if (replace_current)
+        html += "</details>";
+    if (previous)
+        html += "<a class='return-link' href='" + order_url(previous) + "'>Вернуться к заказу № " +
+                std::to_string(previous) + "</a>";
+    return html + "</section></main></body></html>";
 }
 
 std::optional<Selection> try_search(const Interpret& interpret, const std::string& query) {
@@ -275,7 +310,8 @@ std::optional<Selection> try_search(const Interpret& interpret, const std::strin
 }
 
 std::string card_html(const Confirmation& card, long long id, const std::string& csrf,
-                      const std::string& notice, bool public_demo, const std::string& studio_name) {
+                      const std::string& notice, bool public_demo, const std::string& studio_name,
+                      std::optional<long long> current_demo) {
     const auto [state, seats] = describe(card.status);
     std::string html =
         page_header(studio_name, id) + "<section aria-labelledby='title' class='card";
@@ -319,7 +355,18 @@ std::string card_html(const Confirmation& card, long long id, const std::string&
     if (card.status == Status::pending || (card.status == Status::reconciling && !unknown_payment))
         html += form("check", "Проверить оплату", "secondary", id, csrf);
     else if (card.status == Status::creating || unknown_payment)
-        html += "<a class='secondary button' href='/'>Обновить карточку</a>";
+        html += "<a class='secondary button' href='" +
+                (current_demo && *current_demo != id ? order_url(id) : "/") +
+                "'>Обновить карточку</a>";
+    if (current_demo && !completed(card.status))
+        html += "<a class='return-link' href='/welcome'>К поиску</a>";
+    if (current_demo && completed(card.status)) {
+        if (*current_demo == id)
+            html += form("start", "Начать новую запись", "primary", id, csrf);
+        else
+            html += "<a class='secondary button' href='/'>" +
+                    std::string(*current_demo ? "К текущей записи" : "Вернуться к поиску") + "</a>";
+    }
     return html + "</div></section></main></body></html>";
 }
 
@@ -388,16 +435,34 @@ void configure_web(httplib::Server& server, std::string shop,
     server.Get("/card.css", [](const auto&, auto& res) {
         res.set_file_content("web/card.css", "text/css; charset=utf-8");
     });
-    server.Get("/", [shop, studio, studio_name, public_demo, owner_cookie, csrf_cookie,
-                     search_enabled = bool(interpret)](const httplib::Request& req,
-                                                       httplib::Response& res) {
-        const auto owner = ensure_cookie(req, res, owner_cookie, public_demo);
+    const bool search_enabled = bool(interpret);
+    const bool repeat_booking = public_demo && search_enabled;
+    const auto show = [shop, studio, studio_name, public_demo, owner_cookie, csrf_cookie,
+                       search_enabled,
+                       repeat_booking](const httplib::Request& req, httplib::Response& res) {
+        const bool permalink = req.path == "/order";
+        const auto owner = permalink ? cookie(req, owner_cookie)
+                                     : ensure_cookie(req, res, owner_cookie, public_demo);
+        if (owner.empty())
+            return message(res, 404, "Заказ не найден.");
         const auto csrf = ensure_cookie(req, res, csrf_cookie, public_demo);
         auto db = connect();
-        auto id = find_quote(*db, studio.id, owner);
-        if (!id && search_enabled)
-            return res.set_content(search_html(csrf, req.get_param_value("search"), studio_name),
-                                   "text/html; charset=utf-8");
+        const auto current = find_quote(*db, studio.id, owner);
+        if (req.path == "/welcome")
+            return res.set_content(
+                search_html(csrf, req.get_param_value("search"), studio_name, 0, current),
+                "text/html; charset=utf-8");
+        auto id = permalink ? read_id(req, "order_id") : current;
+        if (permalink && !id)
+            return message(res, 400, "Некорректный номер заказа.");
+        if (!id && search_enabled) {
+            auto previous = repeat_booking ? read_id(req, "previous") : 0;
+            if (previous && !completed(order_card(*db, studio.id, owner, previous, shop).status))
+                previous = 0;
+            return res.set_content(
+                search_html(csrf, req.get_param_value("search"), studio_name, previous),
+                "text/html; charset=utf-8");
+        }
         if (!id) {
             const auto quote = public_demo ? issue_demo_quote : issue_quote;
             id = quote(*db, studio.id, owner, studio.session_id, 3);
@@ -412,9 +477,14 @@ void configure_web(httplib::Server& server, std::string shop,
             (card.status == Status::quoted && (flag == "full" || flag == "price")) ||
             (card.status == Status::pending && flag == "checked");
         res.set_content(card_html(card, id, csrf, show_notice ? notice_for(flag) : "", public_demo,
-                                  studio_name),
+                                  studio_name,
+                                  repeat_booking ? std::optional{current} : std::nullopt),
                         "text/html; charset=utf-8");
-    });
+    };
+    server.Get("/", show);
+    server.Get("/order", show);
+    if (repeat_booking)
+        server.Get("/welcome", show);
     if (interpret) {
         auto choose = [studio, public_demo, owner_cookie, csrf_cookie, limited_interpret,
                        interpret = std::move(interpret)](const httplib::Request& req,
@@ -422,16 +492,26 @@ void configure_web(httplib::Server& server, std::string shop,
             const auto owner = cookie(req, owner_cookie);
             if (!valid_form(req, owner, cookie(req, csrf_cookie)))
                 return message(res, 403, "Обновите страницу и повторите запрос.");
+            const bool welcome = public_demo && req.has_param("replace_current");
+            const auto replace_current = welcome ? read_id(req, "replace_current") : 0;
+            if (welcome &&
+                (req.get_param_value_count("replace_current") != 1 ||
+                 (replace_current == 0 && req.get_param_value("replace_current") != "0")))
+                return message(res, 400, "Некорректный номер заказа.");
+            const std::string search_page = welcome ? "/welcome?search=" : "/?search=";
+            const auto previous = public_demo && !welcome ? read_id(req, "previous") : 0;
+            const std::string restore = previous ? "&previous=" + std::to_string(previous) : "";
             const bool search = req.path == "/search";
             const auto query = req.get_param_value("query");
             bool call_interpreter = true;
             {
                 auto db = connect();
-                if (find_quote(*db, studio.id, owner))
-                    return res.set_redirect("/", 303);
+                const auto active = find_quote(*db, studio.id, owner);
+                if (active != replace_current)
+                    return res.set_redirect(active ? "/" : "/welcome", 303);
                 if (search) {
                     if (req.get_param_value_count("query") != 1 || !valid_line(query, 480))
-                        return res.set_redirect("/?search=input", 303);
+                        return res.set_redirect(search_page + "input" + restore, 303);
                     if (limited_interpret)
                         call_interpreter = allow_search(*db, studio.id, owner);
                 }
@@ -440,28 +520,31 @@ void configure_web(httplib::Server& server, std::string shop,
             if (!search) {
                 const auto raw = req.get_param_value("party_size");
                 if (req.get_param_value_count("party_size") != 1 || raw.size() != 1 ||
-                    raw[0] < '1' || raw[0] > '3')
+                    raw[0] < '1' || raw[0] > '3') {
+                    if (previous || welcome)
+                        return res.set_redirect(search_page + "group" + restore, 303);
                     return message(res, 400, "Выберите от одного до трёх участников.");
+                }
                 party = raw[0] - '0';
             } else {
                 auto selection = call_interpreter ? try_search(interpret, query) : std::nullopt;
                 if (!selection) {
                     selection = interpret_local(query);
                     if (selection->action != Selection::Action::search)
-                        return res.set_redirect("/?search=manual", 303);
+                        return res.set_redirect(search_page + "manual" + restore, 303);
                 }
                 if (selection->action == Selection::Action::clarify)
-                    return res.set_redirect("/?search=clarify", 303);
+                    return res.set_redirect(search_page + "clarify" + restore, 303);
                 if (selection->action != Selection::Action::search)
-                    return res.set_redirect("/?search=none", 303);
+                    return res.set_redirect(search_page + "none" + restore, 303);
                 party = selection->party_size;
             }
             if (party < 1)
-                return res.set_redirect("/?search=none", 303);
+                return res.set_redirect(search_page + "none" + restore, 303);
             auto db = connect();
-            const auto id =
-                issue_available_quote(*db, studio.id, owner, studio.session_id, party, public_demo);
-            res.set_redirect(id ? "/" : "/?search=full", 303);
+            const auto id = issue_available_quote(*db, studio.id, owner, studio.session_id, party,
+                                                  public_demo, replace_current);
+            res.set_redirect(id ? "/" : search_page + "full" + restore, 303);
         };
         server.Post("/search", choose);
         server.Post("/choose", choose);
@@ -472,12 +555,14 @@ void configure_web(httplib::Server& server, std::string shop,
         const auto csrf = cookie(req, csrf_cookie);
         if (!valid_form(req, owner, csrf) || req.get_param_value_count("order_id") != 1)
             return message(res, 403, "Обновите карточку и повторите действие.");
-        const auto raw = req.get_param_value("order_id");
-        long long id = 0;
-        const auto [end, ec] = std::from_chars(raw.data(), raw.data() + raw.size(), id);
-        if (ec != std::errc{} || end != raw.data() + raw.size() || id <= 0)
+        const auto id = read_id(req, "order_id");
+        if (!id)
             return message(res, 400, "Некорректный номер заказа.");
         auto db = connect();
+        if (req.path == "/start") {
+            const bool released = release_completed_quote(*db, studio.id, owner, id, shop);
+            return res.set_redirect(released ? "/?previous=" + std::to_string(id) : "/", 303);
+        }
         const bool check = req.path == "/check";
         const auto create_for_order = [&create, id](long long amount) {
             return create(amount, id);
@@ -486,16 +571,20 @@ void configure_web(httplib::Server& server, std::string shop,
                                   : confirm(*db, studio.id, owner, id, shop, create_for_order);
         if (result.status == Status::not_found)
             return message(res, 404, "Заказ не найден.");
-        std::string path = "/";
+        const bool current = find_quote(*db, studio.id, owner) == id;
+        std::string path = current ? "/" : order_url(id);
+        const std::string notice_prefix = current ? "?notice=" : "&notice=";
         if (result.status == Status::no_seats)
-            path += "?notice=full";
+            path += notice_prefix + "full";
         else if (result.status == Status::price_changed)
-            path += "?notice=price";
+            path += notice_prefix + "price";
         else if (check && result.status == Status::pending)
-            path += "?notice=checked";
+            path += notice_prefix + "checked";
         res.set_redirect(path, 303);
     };
     server.Post("/confirm", submit);
     server.Post("/check", submit);
+    if (repeat_booking)
+        server.Post("/start", submit);
 }
 } // namespace booking

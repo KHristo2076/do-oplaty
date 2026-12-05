@@ -60,13 +60,15 @@ struct Browser {
     httplib::Params form() const { return {{"csrf", csrf}, {"order_id", id}}; }
 };
 
-Browser open(httplib::Client& client, bool public_demo = false, bool search_page = false) {
-    const auto response = client.Get("/");
+Browser open(httplib::Client& client, bool public_demo = false, bool search_page = false,
+             const std::string& path = "/") {
+    const auto response = client.Get(path);
     require(response && response->status == 200 &&
                 response->body.find("Керамика для семьи") != std::string::npos,
             "open studio page");
     if (search_page)
-        require(response->body.find("Хочу на керамику втроём") != std::string::npos &&
+        require((response->body.find("Хочу на керамику втроём") != std::string::npos) ==
+                        (path != "/welcome") &&
                     response->body.find("action='/choose'") != std::string::npos &&
                     response->body.find("order_id") == std::string::npos,
                 "first visit offers both search and manual choice");
@@ -219,11 +221,86 @@ void test_public_routes() {
     test_second_studio(first);
 }
 
+// Opening an invitation displays search even when the owner still has an unpaid
+// order. Moving the active pointer must not repoint callbacks or cancel that order.
+void test_welcome(httplib::Client& client, const std::string& origin,
+                  std::atomic<bool>& wait_payment) {
+    auto visitor = open(client, true, true, "/welcome");
+    const auto headers = visitor.headers(origin);
+    const auto body = [&](const std::string& path) {
+        auto result = client.Get(path, headers);
+        require(result && result->status == 200, "read invitation or saved order");
+        return result->body;
+    };
+    const auto post = [&](const std::string& path, const httplib::Params& params) {
+        auto result = client.Post(path, headers, params);
+        require(result && result->status == 303, "redirect after booking form");
+        return result->get_header_value("Location");
+    };
+    require(hidden(body("/welcome"), "replace_current") == "0", "first invitation is a new search");
+    const httplib::Params first_query{
+        {"csrf", visitor.csrf}, {"query", "Хочу на керамику втроём"}, {"replace_current", "0"}};
+    require(post("/search", first_query) == "/", "select first quote from invitation");
+    visitor.id = hidden(body("/"), "order_id");
+    require(post("/confirm", visitor.form()) == "/", "first order gets a payment");
+    const auto pending = body("/");
+    const auto old_url = "/order?order_id=" + visitor.id;
+    require(pending.find("Ожидаем оплату") != std::string::npos &&
+                pending.find("href='/welcome'") != std::string::npos,
+            "pending card opens search");
+    const auto welcome = body("/welcome?replace_current=999999");
+    require(welcome.find("action='/search'") != std::string::npos &&
+                welcome.find("action='/choose'") != std::string::npos &&
+                welcome.find("href='" + old_url + "'") == std::string::npos &&
+                welcome.find("placeholder=") == std::string::npos &&
+                welcome.find("<details class='manual-choice'><summary>Выбрать вручную</summary>") !=
+                    std::string::npos &&
+                hidden(welcome, "replace_current") == visitor.id,
+            "invitation opens a blank search with optional manual choice");
+    auto error = post(
+        "/search",
+        {{"csrf", visitor.csrf}, {"query", "Хочу на керамику"}, {"replace_current", visitor.id}});
+    require(error == "/welcome?search=clarify" &&
+                hidden(body(error), "replace_current") == visitor.id,
+            "clarification stays on the invitation");
+    require(post("/choose",
+                 {{"csrf", visitor.csrf}, {"party_size", "9"}, {"replace_current", visitor.id}}) ==
+                "/welcome?search=group",
+            "invalid choice stays on invitation");
+    require(post("/search", {{"csrf", visitor.csrf}, {"query", "Хочу на керамику вдвоём"}}) ==
+                    "/" &&
+                hidden(body("/"), "order_id") == visitor.id,
+            "ordinary search preserves pending quote");
+    const httplib::Params second{
+        {"csrf", visitor.csrf}, {"party_size", "2"}, {"replace_current", visitor.id}};
+    require(post("/choose", second) == "/", "replace on explicit valid choice");
+    const auto next = body("/");
+    const auto next_id = hidden(next, "order_id");
+    require(next_id != visitor.id && next.find("4 000 ₽") != std::string::npos &&
+                post("/choose", second) == "/" && hidden(body("/"), "order_id") == next_id,
+            "stale form leaves new quote in place");
+    require(body(old_url).find("Ожидаем оплату") != std::string::npos &&
+                post("/confirm", visitor.form()) == old_url,
+            "confirming the previous card returns to its own payment");
+    wait_payment = true;
+    const auto checked = post("/check", visitor.form());
+    require(checked == old_url + "&notice=checked" &&
+                body(checked).find("Статус оплаты проверен") != std::string::npos,
+            "previous pending check renders its own notice");
+    wait_payment = false;
+    require(post("/check", visitor.form()) == old_url &&
+                body(old_url).find("Запись подтверждена") != std::string::npos &&
+                body("/").find("Подтвердить заказ") != std::string::npos &&
+                hidden(body("/"), "order_id") == next_id,
+            "previous booking can complete independently of the new quote");
+}
+
 void test_search_routes() {
     constexpr auto shop = "search-fixture";
     constexpr auto origin = "https://find.example.test";
     LocalServer app;
     std::atomic<int> queries = 0, creates = 0;
+    std::atomic<bool> canceled = false, wait_payment = false;
     booking::configure_web(
         app.server, shop,
         [&](long long amount, long long id) {
@@ -236,7 +313,9 @@ void test_search_routes() {
                                     shop};
         },
         [&](const std::string& id) {
-            return booking::Payment{id, {}, "succeeded", 600000, "RUB", shop};
+            return booking::Payment{
+                id,     {},    wait_payment ? "pending" : (canceled ? "canceled" : "succeeded"),
+                600000, "RUB", shop};
         },
         origin,
         [&](const std::string& query) {
@@ -288,12 +367,33 @@ void test_search_routes() {
     require(pending && pending->body.find("Ожидаем оплату") != std::string::npos &&
                 hidden(pending->body, "order_id") == visitor.id,
             "return to pending order");
+    const auto archived_url = "/order?order_id=" + visitor.id;
+    const auto previous_url = "/?previous=" + visitor.id;
+    require(pending->body.find("href='" + archived_url + "'") != std::string::npos &&
+                pending->body.find("action='/start'") == std::string::npos,
+            "pending order has a permalink and no restart");
+    auto refused = client.Post("/start", headers, visitor.form());
+    auto kept = client.Get("/", headers);
+    require(refused && refused->status == 303 && refused->get_header_value("Location") == "/" &&
+                kept && hidden(kept->body, "order_id") == visitor.id,
+            "pending attempt cannot be released");
     auto check = client.Post("/check", headers, visitor.form());
     auto paid = client.Get("/", headers);
     require(check && check->status == 303 && paid &&
                 paid->body.find("Запись подтверждена") != std::string::npos,
             "return to paid order");
+    require(paid->body.find("action='/start'") != std::string::npos &&
+                paid->body.find("Начать новую запись") != std::string::npos,
+            "paid card offers the next booking");
+    auto bad_csrf = client.Post("/start", headers,
+                                httplib::Params{{"order_id", visitor.id}, {"csrf", "wrong"}});
+    require(bad_csrf && bad_csrf->status == 403, "starting another booking requires consent token");
     const auto other = open(client, true, true);
+    auto foreign = client.Get(archived_url, other.headers(origin));
+    auto masked = client.Get(previous_url, other.headers(origin));
+    require(foreign && foreign->status == 404 && masked && masked->status == 200 &&
+                masked->body.find("class='return-link'") == std::string::npos,
+            "historical links are private");
     auto choose = [&](const std::string& size) {
         return client.Post("/choose", other.headers(origin),
                            httplib::Params{{"party_size", size}, {"csrf", other.csrf}});
@@ -307,6 +407,65 @@ void test_search_routes() {
                 one->body.find("1 участник</dd>") != std::string::npos && creates == 1 &&
                 queries == count,
             "manual selection is priced from the catalog without payment or interpretation");
+    auto released = client.Post("/start", headers, visitor.form());
+    require(released && released->status == 303 &&
+                released->get_header_value("Location") == previous_url,
+            "release completed order and redirect to search");
+    auto restart = client.Get(previous_url, headers);
+    require(restart && restart->body.find("action='/search'") != std::string::npos &&
+                restart->body.find("class='return-link' href='" + archived_url + "'") !=
+                    std::string::npos &&
+                hidden(restart->body, "previous") == visitor.id,
+            "new search links back to authorized paid booking");
+    for (const auto& [path, field] :
+         {std::pair{"/search", "query"}, std::pair{"/choose", "party_size"}}) {
+        auto result = client.Post(
+            path, headers,
+            httplib::Params{{"csrf", visitor.csrf}, {"previous", visitor.id}, {field, ""}});
+        require(result && result->status == 303 &&
+                    result->get_header_value("Location").ends_with("&previous=" + visitor.id),
+                "form error preserves previous ID");
+        auto retry_page = client.Get(result->get_header_value("Location"), headers);
+        require(retry_page && retry_page->body.find("class='return-link' href='" + archived_url +
+                                                    "'") != std::string::npos,
+                "previous order accessible after form error");
+    }
+    auto historic = client.Get(archived_url, headers);
+    require(historic && historic->body.find("Запись подтверждена") != std::string::npos &&
+                historic->body.find("action='/start'") == std::string::npos &&
+                historic->body.find("Вернуться к поиску") != std::string::npos,
+            "paid card survives release");
+    auto next_quote = client.Post(
+        "/choose", headers,
+        httplib::Params{{"csrf", visitor.csrf}, {"previous", visitor.id}, {"party_size", "3"}});
+    auto next = client.Get("/", headers);
+    require(next_quote && next_quote->status == 303 && next && next->status == 200,
+            "begin a distinct quote");
+    auto next_id = hidden(next->body, "order_id");
+    require(next_id != visitor.id, "new order has its own ID");
+    auto replay = client.Post("/start", headers, visitor.form());
+    auto still_current = client.Get("/", headers);
+    historic = client.Get(archived_url, headers);
+    require(replay && replay->status == 303 && replay->get_header_value("Location") == "/" &&
+                still_current && hidden(still_current->body, "order_id") == next_id && historic &&
+                historic->body.find("К текущей записи") != std::string::npos &&
+                historic->body.find("action='/start'") == std::string::npos && creates == 1,
+            "replaying the old start cannot remove the replacement order or book more seats");
+    visitor.id = next_id;
+    canceled = true;
+    auto confirmed_again = client.Post("/confirm", headers, visitor.form());
+    auto canceled_again = client.Post("/check", headers, visitor.form());
+    const auto cancel_card = client.Get("/", headers);
+    auto cancel_start = client.Post("/start", headers, visitor.form());
+    require(
+        confirmed_again && confirmed_again->status == 303 && canceled_again &&
+            canceled_again->status == 303 && cancel_card &&
+            cancel_card->body.find("Оплата отменена") != std::string::npos &&
+            cancel_card->body.find("Начать новую запись") != std::string::npos && cancel_start &&
+            cancel_start->get_header_value("Location") == "/?previous=" + next_id && creates == 2,
+        "canceled booking also allows a fresh search");
+    canceled = false;
+    test_welcome(client, origin, wait_payment);
 }
 
 void test_limited_search_routes() {

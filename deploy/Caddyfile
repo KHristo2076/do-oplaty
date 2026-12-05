@@ -9,7 +9,7 @@
 	handle @invitation {
 		header Cache-Control no-store
 		header Set-Cookie "__Host-do_oplaty_demo={$DEMO_COOKIE}; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=172800"
-		redir * / 303
+		redir * /welcome 303
 	}
 	@jury expression `{http.request.cookie.__Host-do_oplaty_demo} != "" && {http.request.cookie.__Host-do_oplaty_demo} == {env.DEMO_COOKIE}`
 	handle @jury {

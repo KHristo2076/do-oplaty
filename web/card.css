@@ -79,6 +79,17 @@ header {
   white-space: nowrap;
 }
 
+.number[href], .return-link {
+  color: var(--accent);
+  text-underline-offset: 3px;
+}
+
+.return-link {
+  display: inline-block;
+  margin-top: 18px;
+  font-size: 14px;
+}
+
 .card {
   background: var(--paper);
   border: 1px solid var(--line);
@@ -321,4 +332,21 @@ button, .button {
   font-size: 14px;
   line-height: 1.5;
   color: var(--muted);
+}
+
+.manual-choice {
+  border-top: 1px solid var(--line);
+  margin-top: 24px;
+  padding-top: 14px;
+}
+
+.manual-choice summary {
+  color: var(--accent);
+  font-size: 14px;
+  font-weight: 620;
+  cursor: pointer;
+}
+
+.manual-choice[open] summary {
+  margin-bottom: 14px;
 }

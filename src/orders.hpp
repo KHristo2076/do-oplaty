@@ -47,10 +47,16 @@ long long issue_demo_quote(PGconn& db, const std::string& studio, const std::str
 
 long long find_quote(PGconn& db, const std::string& studio, const std::string& owner);
 
-// Returns the existing visitor order. For a new selection, snapshots catalog price only
-// if the session has the requested capacity. Reserving seats still requires confirmation.
+// Detaches only the current, shop-matched terminal order from the visitor's selection.
+// Replaying an older request leaves a later selection and all payment history intact.
+bool release_completed_quote(PGconn& db, const std::string& studio, const std::string& owner,
+                             long long order_id, const std::string& shop);
+
+// Quotes a session with enough seats. In a demo, the exact current ID may be replaced
+// with an independent run; a stale ID reopens the current selection. No seats are reserved.
 long long issue_available_quote(PGconn& db, const std::string& studio, const std::string& owner,
-                                long long session_id, int party_size, bool demo);
+                                long long session_id, int party_size, bool demo,
+                                long long replace_current = 0);
 
 // Commits one search allowance before an external request. All studios share 100 daily
 // slots; a visitor may use three per studio per UTC day. A database error stops the request.

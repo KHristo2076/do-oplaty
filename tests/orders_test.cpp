@@ -504,6 +504,93 @@ void test_available_quotes(PGconn& db) {
     expect_row(db, "SELECT count(*)=1 AND sum(available)=3 FROM sessions WHERE demo_template_id=10",
                "demo quote must not reserve the independent seats");
 }
+void test_release_completed_quote(PGconn& db) {
+    using booking::find_quote;
+    using booking::issue_demo_quote;
+    using booking::release_completed_quote;
+    execute(
+        db,
+        "INSERT INTO sessions(id,studio,available,price_kopecks) VALUES (11,'repeat',3,200000)");
+    for (const std::string terminal : {"succeeded", "canceled"}) {
+        const std::string owner = "visitor-" + terminal;
+        const auto first = issue_demo_quote(db, "repeat", owner, 11, 3);
+        expect(!release_completed_quote(db, "repeat", owner, first, "shop-a"),
+               "an unconfirmed selection cannot be released");
+        booking::confirm(db, "repeat", owner, first, "shop-a",
+                         [&](long long sum) { return pending(sum, owner); });
+        expect(!release_completed_quote(db, "repeat", owner, first, "shop-a") &&
+                   find_quote(db, "repeat", owner) == first,
+               "pending payment stays current");
+        const auto terminal_card = booking::check_payment(db, "repeat", owner, first, "shop-a",
+                                                          [&](const std::string& id) {
+                                                              auto payment = pending(600000, id);
+                                                              payment.status = terminal;
+                                                              return payment;
+                                                          });
+        expect(!release_completed_quote(db, "repeat", owner, first, "other-shop") &&
+                   !release_completed_quote(db, "other-studio", owner, first, "shop-a") &&
+                   !release_completed_quote(db, "repeat", "other-client", first, "shop-a") &&
+                   find_quote(db, "repeat", owner) == first,
+               "only the original context may release the selection");
+        expect(release_completed_quote(db, "repeat", owner, first, "shop-a") &&
+                   find_quote(db, "repeat", owner) == 0,
+               "completed selection can be released");
+        const auto second = issue_demo_quote(db, "repeat", owner, 11, 2);
+        expect(second > 0 && second != first &&
+                   !release_completed_quote(db, "repeat", owner, first, "shop-a") &&
+                   find_quote(db, "repeat", owner) == second,
+               "stale action cannot release a newer selection");
+        const auto history = booking::order_card(db, "repeat", owner, first, "shop-a");
+        expect(history.status == terminal_card.status && history.payment_id == owner &&
+                   history.booked_seats == (terminal == "succeeded" ? 3 : 0) &&
+                   history.total_kopecks == 600000 && history.reserved_seats == 0,
+               "historic order, payment and booked seats remain intact");
+    }
+}
+
+void test_replace_demo_quote(PGconn& db) {
+    using booking::find_quote;
+    using booking::issue_available_quote;
+    execute(db,
+            "INSERT INTO sessions(id,studio,available,price_kopecks) VALUES (12,'jury',3,200000)");
+    const auto first = issue_available_quote(db, "jury", "judge", 12, 3, true);
+    const auto pending_order =
+        booking::confirm(db, "jury", "judge", first, "shop-a",
+                         [](long long sum) { return pending(sum, "previous-demo"); });
+    expect(pending_order.status == Status::pending, "original demo has a payable reservation");
+    expect(issue_available_quote(db, "jury", "judge", 12, 3, false, first) == 0 &&
+               issue_available_quote(db, "jury", "other", 12, 3, true, first) == 0 &&
+               issue_available_quote(db, "unknown", "judge", 12, 3, true, first) == 0,
+           "replacement is confined to the current demo visitor");
+    expect(issue_available_quote(db, "jury", "judge", 12, 4, true, first) == 0 &&
+               issue_available_quote(db, "jury", "judge", 999, 3, true, first) == 0 &&
+               find_quote(db, "jury", "judge") == first,
+           "unsatisfied replacement preserves selection");
+    const auto second = issue_available_quote(db, "jury", "judge", 12, 2, true, first);
+    expect(second > 0 && second != first &&
+               issue_available_quote(db, "jury", "judge", 12, 2, true, first) == second &&
+               find_quote(db, "jury", "judge") == second,
+           "a repeated invitation selection reuses its result");
+    const auto previous = booking::order_card(db, "jury", "judge", first, "shop-a");
+    const auto current = booking::order_card(db, "jury", "judge", second, "shop-a");
+    expect(previous.status == Status::pending && previous.payment_id == pending_order.payment_id &&
+               previous.confirmation_url == pending_order.confirmation_url &&
+               previous.reserved_seats == 3 && current.status == Status::quoted &&
+               current.party_size == 2 && current.session_id != previous.session_id &&
+               current.reserved_seats == 0,
+           "the prior link and reservation remain valid beside the independent quote");
+    expect_row(db, "SELECT count(*)=2 FROM sessions WHERE demo_template_id=12",
+               "replays and rejected replacements create no extra sessions");
+    const auto booked =
+        booking::check_payment(db, "jury", "judge", first, "shop-a", [](const std::string& id) {
+            auto p = pending(600000, id);
+            p.status = "succeeded";
+            return p;
+        });
+    expect(booked.status == Status::succeeded && booked.booked_seats == 3 &&
+               find_quote(db, "jury", "judge") == second,
+           "previous payment can finish independently");
+}
 void test_search_allowances(PGconn& setup) {
     using booking::allow_search;
     execute(setup, "CREATE SCHEMA quota_test; CREATE TABLE quota_test.search_daily_usage "
@@ -574,6 +661,8 @@ int main() {
         test_invalid_creation(*db);
         test_demo_sessions(*db);
         test_available_quotes(*db);
+        test_release_completed_quote(*db);
+        test_replace_demo_quote(*db);
         test_search_allowances(*db);
         test_local_search();
         test_search_gateway();
